@@ -395,10 +395,10 @@ def test_todo_follows_the_qa_fix_loop_and_ignores_previews(tmp_path):
     info, s = steps(log)
     assert s[3]["detail"] == "iteration 2: classify exit 0 (clean)" and s[4]["state"] == "done"
     assert info["current"] == 5 and info["category"] == "current"
-    assert "cmip7repack -x' _ " + WORK in info["command"]
+    assert "cmip7repack -x -z 2' _ " + WORK in info["command"]
     run_line(log, "2026-11-07", ["sh", "-c", "find $1 | xargs -0 cmip7repack -x", "_", WORK])  # preview
     info, s = steps(log)
-    assert s[5]["state"] == "next" and "cmip7repack -o' _ " + WORK in info["command"]
+    assert s[5]["state"] == "next" and "cmip7repack -o -z 2' _ " + WORK in info["command"]
     run_line(log, "2026-11-07", ["sh", "-c", "find $1 | xargs -0 cmip7repack -o", "_", WORK])
     assert todo_json(log, "SIM01")["command"] == "tb etb done SIM01 fixed"
 
@@ -411,7 +411,7 @@ def test_the_real_repack_as_a_job_when_the_site_has_one(tmp_path, monkeypatch):
     run_line(log, "2026-11-03", ["esgqa", "-o", f"{RUN_DIR}/qa_1", WORK])
     run_line(log, "2026-11-03", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"])
     info, _ = steps(log)
-    assert info["current"] == 5 and "cmip7repack -x' _ " + WORK in info["command"]  # the preview stays light
+    assert info["current"] == 5 and "cmip7repack -x -z 2' _ " + WORK in info["command"]  # the preview stays light
     run_line(log, "2026-11-04", ["sh", "-c", "find $1 | xargs -0 cmip7repack -x", "_", WORK])
     assert todo_json(log, "SIM01")["command"] == "SIMU=SIM01 ccc_msub /s/repack-job.sh"
     real = ["sh", "-c", "find $1 | xargs -0 -n 20 -P $2 cmip7repack -o", "_", WORK, "16"]
