@@ -115,7 +115,7 @@ etb todo --later                    # published, waiting for the delay before rm
 etb todo --all                      # every simulation, finished ones included
 etb reopen $SIMU --note "v2: ..."   # a new version: steps 3-10 start again from now
 etb abandon $SIMU [--delete]        # drop it (wrong simulation...); --delete removes WORK and RUN
-etb restart $SIMU --from 1|3        # start again from the copy (1) or from QA (3)
+etb restart $SIMU --from N         # start again from step N: 1 copy, 3 QA, 5 repack, 6 DRS, 7 final QA, 8 mapfiles
 ```
 
 ```text
@@ -221,7 +221,9 @@ CM6-ESMCO2-FT-esm-pi.01   (last milestone copied 2026-11-02)
 `✓` done, `▶` next, `⧗` running, `†` dead, `✗` failed or blocked, `–` skipped (a later milestone was recorded
 anyway), `…` waiting for the delay, `·` not yet. The steps are read from the milestones and from the commands
 recorded in the log: 1 copy, 2 deduplicate, 3-4 the QA -> fix loop (iteration number, `classify` decision; done when `classify`
-exits 0), 5 repack (the real run as `$ETB_JOB_REPACK` when set, files in parallel; with `$ETB_JOB_REPACK_SHARDS`, e.g. `SIMU={simu} SHARDS=auto bash /path/repack-job.sh`, the preview `DRYRUN=1 …` and the real run over several jobs, followed together: the milestone only once all K shards are done), 6 esgdrs, 7 the final QA gate on the version directories of the DRS (`esgqa -b /files/`; `classify --final` exits 0; `$ETB_JOB_FINAL_QA` for a job), 8 the mapfiles (one per dataset, flat in
+exits 0), 5 repack (the real run as `$ETB_JOB_REPACK` when set, files in parallel; with `$ETB_JOB_REPACK_SHARDS`, e.g. `SIMU={simu} SHARDS=auto bash /path/repack-job.sh`, the preview `DRYRUN=1 …` and the real run over several jobs, followed together; then the packing check, `CHECK=1 …` or `check_cmip7_packing` on every file, which lists the
+files not packed in `<RUN>/repack-check.failed*` and suggests repacking them again, `AGAIN=1 <ETB_JOB_REPACK>`, then
+checking again: the milestone only once the check passes), 6 esgdrs, 7 the final QA gate on the version directories of the DRS (`esgqa -b /files/`; `classify --final` exits 0; `$ETB_JOB_FINAL_QA` for a job), 8 the mapfiles (one per dataset, flat in
 `<WORK>/Mapfiles`, for the publication; `$ETB_JOB_MAPFILE` for a job), 9 publication, 10 rm SRC. Previews never count (`--dry-run`, `esgdrs make tree`,
 `cmip7repack -x`). A command belongs to a simulation when it names its WORK directory or a path with the
 simulation name as a whole component (`$RUN/qa_1/...`). Something running or dead comes first in the next action.
@@ -238,12 +240,28 @@ etb abandon $SIMU --note "why"            # etb todo no longer lists it (--all s
 etb abandon $SIMU --delete                # also remove its WORK and RUN (<work dir>/_runs/SIMU, or --run DIR)
 etb restart $SIMU --from 1 --delete       # start again from the copy: WORK and RUN removed, then etb copy again
 etb restart $SIMU --from 3 --delete       # start again from QA: qa_*, fixplan_*, fixlog* removed, WORK kept
+etb restart $SIMU --from 5 --note "why"   # start again from the repack (6: the DRS, 7: the final QA, 8: the mapfiles)
 ```
 
 Steps 2-5 change WORK in place, so going back before them means a fresh copy (`--from 1`); `--from 3` keeps
 fixes already applied (it warns). SRC is never touched; a directory is only removed if it is named after the
 simulation and is not, or does not contain, the source. Both refuse `--delete` once the simulation was linked into
-the DRS, and `restart` refuses a linked simulation altogether: for a new version, use `etb reopen`.
+the DRS, and `restart --from 1|3` refuses a linked simulation: for a new version, use `etb reopen`.
+
+`restart --from 5|6|7|8` keeps the steps before N (the QA loop stays done) and starts again from the repack, the
+DRS, the final QA or the mapfiles: a repack to redo, a DRS made too early. What the later steps left on disk is not
+removed by etb: until each step is redone, `etb todo SIMU` gives the commands first ("first undo what the later steps
+left"; `UNDO` in the summary):
+
+```text
+test -z "$(find <its DRS directories> -type f -links 1 | head -1)" && rm -rf <its DRS directories>
+mv <RUN>/qa_final <RUN>/qa_final.before-<date>
+mv <WORK>/Mapfiles <WORK>/Mapfiles.before-<date>
+```
+
+The DRS of the simulation (`<root>/MIP-DRS7/CMIP7/*/*/<source>/<experiment>/<variant>`, the root from its
+`esgdrs make upgrade`) is only removed while every file there still has its WORK link: a file with a single link
+would be the only copy of its data. Refused once published (unpublish it on ESGF first, then `etb reopen`).
 
 `etb reopen` is for a new version of a published simulation (a fix with `apply --break-hardlinks`): from then on,
 steps 3-10 only count what happens after it, so the old QA, DRS and publication no longer show as done. copy,
