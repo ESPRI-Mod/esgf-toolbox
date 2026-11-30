@@ -605,6 +605,20 @@ def test_the_list_of_simulations_is_one_line_each_without_commands(tmp_path, mon
     assert sim03.startswith("SIM03") and "RUNNING" in sim03 and "IN PROGRESS" not in sim03
     assert not any(token in "\n".join(lines[:3]) for token in (" tb ", "tb0 ", "ccc_msub", "SHARDS=", "-> "))
 
+
+def test_files_laid_out_flat_in_work_are_said(tmp_path):
+    """scen7-vl: 1527 files directly in WORK/CMIP7/ instead of WORK/CMIP7/<realm>/."""
+    log, work = tmp_path / "runs.jsonl", tmp_path / "work" / "SIM05"
+    (work / "CMIP7" / "ATM").mkdir(parents=True)
+    (work / "CMIP7" / "ATM" / "ta_x.nc").write_text("")
+    milestone_line(log, "SIM05", "copied", "2026-11-01", work=str(work))
+    assert todo_json(log, "SIM05")["warnings"] == []                       # the source's layout: nothing to say
+    for name in ("tas_x.nc", "tos_x.nc"):
+        (work / "CMIP7" / name).write_text("")
+    (warning,) = todo_json(log, "SIM05")["warnings"]
+    assert warning.startswith(f"2 files directly in {work}/CMIP7/, not in a realm folder")
+    assert "[1 warning]" in runner.invoke(etb.app, ["todo", "--log", str(log)]).output
+
 def test_todo_shows_a_blocking_decision_and_a_move_without_link(tmp_path):
     log = tmp_path / "runs.jsonl"
     copied(log)
