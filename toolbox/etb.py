@@ -1223,6 +1223,14 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
 STEPS_RANGE = range(1, len(STEPS) + 1)
 
 
+def _status(info: dict) -> str:
+    """One word for where a simulation stands, from its current step: RUNNING, DEAD, BLOCKED, TO DO, WAITING..."""
+    if info["category"] in ("done", "abandoned"):
+        return info["category"].upper()
+    state = info["steps"][info["current"] - 1]["state"] if info["current"] else "done"
+    return {"running": "RUNNING", "dead": "DEAD", "failed": "BLOCKED", "waiting": "WAITING"}.get(state, "TO DO")
+
+
 def _command_lines(info: dict) -> list[str]:
     """The commands to run, each under its title, the usual one last (the line to copy when all is normal): going
     on past a blocked QA, then the same step without a job, then the next command. One command alone: as is."""
@@ -1311,13 +1319,16 @@ def todo_command(
         return
     if not infos:
         typer.echo("nothing to do now" if not later else "nothing waiting")
+    # one line per simulation: where it stands and what it waits for; the commands are in etb todo SIMU
+    width = shutil.get_terminal_size((160, 24)).columns
     for info in infos:
         strip = "".join(SYMBOL[step["state"]] for step in info["steps"])
-        typer.echo(f"{info['simu']:32} {strip}  {info['next']}")
-        for line in _command_lines(info):
-            typer.echo(f"{'':33}{line}")
-        for warning in info["warnings"]:
-            typer.echo(f"{'':32} warning: {warning}")
+        warnings = f"[{len(info['warnings'])} warning{'s' if len(info['warnings']) > 1 else ''}] " if info["warnings"] else ""
+        line = (f"{info['simu']:32} {strip}  {_status(info):9} {warnings}"
+                f"{info['next'].removeprefix('IN PROGRESS — ')}")
+        typer.echo(line if len(line) <= width else line[:width - 1] + "…")
+    if infos:
+        typer.echo("  details, commands and warnings: etb todo <SIMU>")
     waiting = sum(i["category"] == "later" for i in hidden)
     finished = sum(i["category"] in ("done", "abandoned") for i in hidden)
     if waiting or finished:

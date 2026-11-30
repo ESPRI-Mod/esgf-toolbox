@@ -119,14 +119,18 @@ etb restart $SIMU --from 1|3        # start again from the copy (1) or from QA (
 ```
 
 ```text
-CM6-ESMCO2-FT-esm-pi.01          ✓✓✗✓······  step 3 QA: iteration 2: classify exit 20, new_rule: rule or review needed, PR on esgf-fix-tool
-                                 tb0 esgf-fix-tool classify /ccc/work/.../_runs/CM6-ESMCO2-FT-esm-pi.01/qa_2/qa_result_*[0-9a-f].json --show 30
-CM6-ESMCO2-FT-hist.02            ✓✓▶·······  step 3 QA: QA iteration 1 (big simulation: the qa-job.sh job)
-                                 tb esgqa -t wcrp_cmip7:1.0 -t cf:1.11 -o /ccc/work/.../_runs/CM6-ESMCO2-FT-hist.02/qa_1 /ccc/work/.../CM6-ESMCO2-FT-hist.02
+CM6-ESMCO2-FT-amip-r1            ✓✓✗✗······  BLOCKED   step 4 fix: fix iteration 4: dry run done, nothing would change — 75 files: would c…
+CM6-ESMCO2-FT-hist.02            ✓✓⧗·······  RUNNING   step 3 QA: QA iteration 1 running since 2026-11-27 15:20
+FT-1pctCO2-CO2conc-01            ✓✓✓✓▶·····  TO DO     step 5 repack: preview first (-x), as jobs
+  details, commands and warnings: etb todo <SIMU>
 (+ 1 waiting for the delay: etb todo --later; 0 done or abandoned: etb todo --all)
 ```
 
-Under each simulation is the command to run next, ready to copy-paste. It names that simulation's own SRC, WORK
+Without a simulation, `etb todo` is the summary: one line per simulation, its steps, one word for where it stands
+(RUNNING, DEAD, BLOCKED, TO DO, WAITING) and the current step, cut to the terminal's width; a simulation with
+warnings says how many (`[2 warnings]`). The commands and the warnings themselves are in `etb todo <SIMU>`.
+
+In `etb todo <SIMU>`, under the steps, is the command to run next, ready to copy-paste. It names that simulation's own SRC, WORK
 and RUN (`<work dir>/_runs/SIMU`), since the shell's `$WORK` may be another simulation's, writes out the QA tests
 (`-t wcrp_cmip7:1.0 -t cf:1.11`, right even without `etb-env.sh`), and uses `$PROJECT`, `$DRS_ROOT`, `$VERSION`,
 `$DRS_SIMU`, `$COPY_ONLY` from `etb-env.sh`. A preview moves it on to the
