@@ -499,6 +499,49 @@ def _layout_warnings(work: str | None) -> list[str]:
             "the rules limited to a realm do not apply to them; put them back in their folder (mv keeps the DRS links)"]
 
 
+def _drs_dirs(work: str | None, root: str) -> list[str] | None:
+    """This simulation's directories in the DRS: <root>/MIP-DRS7/CMIP7/<activity>/<institution>/<source>/<experiment>/
+    <variant>, from the facets of one WORK file name (as etb-env.sh finds DRS_SIMU); None if WORK cannot tell."""
+    if not work or not Path(work).is_dir():
+        return None
+    facets = next((f for f in (p.stem.split("_") for p in Path(work).rglob("*.nc")) if len(f) >= 8), None)
+    if not facets:  # no file in the DRS syntax
+        return None
+    return sorted(str(p) for p in Path(root).glob(f"MIP-DRS7/CMIP7/*/*/{facets[5]}/{facets[6]}/{facets[7]}")
+                  if p.is_dir())
+
+
+def _undo_commands(reset: dict | None, found: list, work: str | None, w: str, rd: str, simu: str) -> list[str]:
+    """After restart --from 5-8: what the later steps left on disk, to undo before doing them again, as long as
+    each step was not redone since: the DRS of this simulation (only if every DRS file still has its WORK link:
+    a file with a single link would be the only copy of its data), the final QA report, the mapfiles."""
+    if not reset or reset["milestone"] != "restarted" or _reset_step(reset) < 5:
+        return []
+    n, t = _reset_step(reset), reset["time"]
+    before = [(k, r) for k, r, start in found if start < t]
+    after = {k for k, _, start in found if start >= t}
+    undo, day = [], t[:10].replace("-", "")
+    upgrades = [r for k, r in before if k == "drs"]
+    if n <= 6 and "drs" not in after and upgrades:
+        argv = upgrades[-1]["argv"]
+        root = argv[argv.index("--root") + 1] if "--root" in argv[:-1] else "$DRS_ROOT"
+        found_dirs = _drs_dirs(work, root)
+        dirs = "$DRS_SIMU" if found_dirs is None else " ".join(found_dirs)  # WORK cannot tell: etb-env.sh's
+        if dirs:  # nothing in the DRS any more: already undone
+            undo.append(f'test -z "$(find {dirs} -type f -links 1 | head -1)" && rm -rf {dirs}   '
+                        "# the DRS of this simulation (refused if a file there has lost its WORK link)")
+    if n <= 7 and "final-qa" not in after and Path(f"{rd}/qa_final").is_dir():
+        undo.append(f"mv {rd}/qa_final {rd}/qa_final.before-{day}   # the old final QA, set aside")
+    if n <= 8 and "mapfile" not in after and any(Path(f"{w}/Mapfiles").glob("*.map")):
+        undo.append(f"mv {w}/Mapfiles {w}/Mapfiles.before-{day}   # the old mapfiles, set aside")
+    return undo
+
+
+def _reset_step(record: dict) -> int:
+    """The first step a reset milestone starts again: restarted --from N, reopened 3 (QA)."""
+    return int(record.get("from_step") or 3) if record["milestone"] == "restarted" else 3
+
+
 def missing_evidence(records: list[dict], runs: list[dict], window: str = "") -> list[str]:
     """Milestones with no matching successful command in the log, e.g. 'linked' but no esgdrs --link run.
     A command counts when it ran between the previous milestone and this one; apply and esgdrs must also
@@ -572,6 +615,8 @@ def run_kind(argv: list[str], work: str | None) -> tuple[str, bool] | None:
         return "drs", argv[2] == "tree"
     if name == "esgmapfile" and sub == "make":
         return "mapfile", False
+    if any("check_cmip7_packing" in a for a in argv):  # repack-job.sh CHECK=1, or the check without a job
+        return "repack-check", False
     if any("cmip7repack" in a for a in argv):  # usually inside sh -c 'find ... | xargs cmip7repack -o'
         tokens = " ".join(argv).replace("'", " ").replace('"', " ").split()
         return "repack", "-o" not in tokens
@@ -632,8 +677,8 @@ def _shard(argv: list[str]) -> tuple[int, int] | None:
 
 
 def _repack_shard(argv: list[str]) -> tuple[int, int] | None:
-    """(k, K) of a repack-job.sh shard: its file list is $RUN/repack[-x].list.shard-<k>of<K>; else None."""
-    m = re.search(r"repack(?:-x)?\.list\.shard-(\d+)of(\d+)", " ".join(argv))
+    """(k, K) of a repack-job.sh shard: its file list is $RUN/repack[-x|-check].list.shard-<k>of<K>; else None."""
+    m = re.search(r"repack(?:-x|-check)?\.list\.shard-(\d+)of(\d+)", " ".join(argv))
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
@@ -744,15 +789,18 @@ def _output(argv: list[str]) -> str | None:
 
 def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months: int, today: date) -> dict:
     """Each step of one simulation: state, detail, date and the command to run; the current step."""
-    # reopen / restart start a new window: steps 3-10 (or, after restart --from 1, every step) only count
-    # what happened after it
+    # reopen / restart start a new window for the steps they reset: restart --from N resets steps N-10 (--from 1:
+    # every step), reopen steps 3-10. A step only counts what happened after the latest reset reaching it.
     resets = sorted((r for r in records if r["milestone"] in ("reopened", "restarted")), key=lambda r: r["time"])
     window = resets[-1]["time"] if resets else ""
-    fresh = max((r["time"] for r in resets if r.get("from_step") == 1), default="")
+
+    def since(step):
+        return max((r["time"] for r in resets if _reset_step(r) <= step), default="")
     reached = {}
     for r in sorted(records, key=lambda r: r["time"]):
-        if r["milestone"] in MILESTONE_STEP and r["time"] >= (fresh if r["milestone"] in PERMANENT else window):
-            reached[r["milestone"]] = r  # the last one
+        m = r["milestone"]
+        if m in MILESTONE_STEP and r["time"] >= since(1 if m in PERMANENT else MILESTONE_STEP[m]):
+            reached[m] = r  # the last one
     abandoned = max((r for r in records if r["milestone"] == "abandoned" and r["time"] > window),
                     key=lambda r: r["time"], default=None)
     work = reached.get("copied", {}).get("work")
@@ -797,20 +845,18 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         else:
             put(i, "failed", fail or f"{label} exit {run.get('exit_code')}", run, look or _rerun(run["argv"]))
 
-    def last(*kinds, everywhere=False):  # everywhere: also before reopen (steps 1-2 are done once)
-        since = fresh if everywhere else window
-        return next(((k, r) for k, r, start in reversed(found) if k in kinds and start >= since), (None, None))
+    def last(*kinds, step=1):  # the latest run of these kinds that counts for this step
+        return next(((k, r) for k, r, start in reversed(found) if k in kinds and start >= since(step)), (None, None))
 
-    def previewed(kind, after="", everywhere=False):
+    def previewed(kind, after="", step=1):
         """The latest finished preview of this kind: exit 0, or exit 1 (some files or pairs would fail)."""
-        since = max(after, fresh if everywhere else window)
-        return next((r for k, r, start in reversed(previews) if k == kind and start >= since and (
+        return next((r for k, r, start in reversed(previews) if k == kind and start >= max(after, since(step)) and (
             run_state(r, log) == "ok" or (run_state(r, log) == "failed" and r.get("exit_code") == 1))), None)
 
     # 1-2: once per simulation, whatever the window
     if "copied" in reached:
         put(1, "done", f"copied, {reached['copied'].get('files', '?')} files", reached["copied"])
-    elif (run := last("copy", everywhere=True)[1]):
+    elif (run := last("copy", step=1)[1]):
         from_run(1, run, "etb copy", fail="etb copy: files differ in WORK, see its output")
     else:
         check = "tb etb copy $SRC $WORK --only $COPY_ONLY"
@@ -818,10 +864,10 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         put(1, "todo", "copy SRC to WORK: the copy job (it checks the copy and records the milestone at the end)"
             if job else "copy SRC to WORK (big simulation: a parallel copy job first, then this to check)",
             command=alt(job, check))
-    if (run := last("deduplicate", everywhere=True)[1]):
+    if (run := last("deduplicate", step=2)[1]):
         from_run(2, run, "deduplicate", fail="deduplicate exit 1: some pairs failed, both files kept",
                  look=f"grep '\"status\": \"failed\"' {rd}/deduplicate.jsonl | tail -5")
-    elif previewed("deduplicate", everywhere=True):
+    elif previewed("deduplicate", step=2):
         put(2, "todo", "dry run done: now for real (apply also deduplicates, so this can be skipped)",
             command=f"tb esgf-fix-tool deduplicate {w} --only-under {w} --fixlog {rd}/deduplicate.jsonl")
     else:
@@ -942,7 +988,7 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
 
     n, plan, planned, applies = 0, None, "", []
     for kind, run, start in found:
-        if start < window or kind not in ("qa", "classify", "plan", "apply"):
+        if start < since(3) or kind not in ("qa", "classify", "plan", "apply"):
             continue
         number = re.search(r"qa_(\d+)", " ".join(run["argv"]))
         state = run_state(run, log)
@@ -994,7 +1040,7 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
     # the dry run of the current plan: one whole run, or K shards (DRYRUN=1 SHARDS=... bash apply-job.sh)
     dries, total = [], 0
     for k, r, start in previews:
-        if k == "apply" and start >= max(window, planned):
+        if k == "apply" and start >= max(since(4), planned):
             dries.append(r)
     if dries and (shard := _shard(dries[-1]["argv"])):
         total = shard[1]
@@ -1067,13 +1113,13 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
                 latest[s[0]] = r
         return [latest[k] for k in sorted(latest)], shard[1]
 
-    def repack_shards_state(group, total, preview):
+    def repack_shards_state(group, total, preview, check=False):
         """For K shards: (state, detail, source, command) while they are not all finished, else None."""
         states = {r["run_id"]: run_state(r, log) for r in group}
-        what = f"cmip7repack{' preview (-x)' if preview else ''}"
+        what = "packing check" if check else f"cmip7repack{' preview (-x)' if preview else ''}"
 
-        def finished(r):  # a preview may end with exit 1 (some files would fail), a real run only with 0
-            return states[r["run_id"]] == "ok" or (preview and states[r["run_id"]] == "failed"
+        def finished(r):  # a preview or a check may end with exit 1 (some files would fail / not packed)
+            return states[r["run_id"]] == "ok" or ((preview or check) and states[r["run_id"]] == "failed"
                                                     and r.get("exit_code") == 1)
         running = [r for r in group if states[r["run_id"]] == "running"]
         if running:
@@ -1085,16 +1131,46 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         bad = next((r for r in group if not finished(r)), None)
         k = _repack_shard(bad["argv"])[0] if bad else next(
             k for k in range(1, total + 1) if k not in {_repack_shard(r["argv"])[0] for r in group})
-        again = (f"DRYRUN=1 SHARD={k}/{total} {repack_job}" if preview else f"SHARD={k}/{total} RESUME=1 {repack_job}"
-                 ) if repack_job else ""
+        again = (f"CHECK=1 SHARD={k}/{total} {repack_job}" if check else f"DRYRUN=1 SHARD={k}/{total} {repack_job}"
+                 if preview else f"SHARD={k}/{total} RESUME=1 {repack_job}") if repack_job else ""
         if bad is None:
             return "next", f"{what}, shard {k}/{total} still to run", None, again
         state = states[bad["run_id"]]
         why = "stopped with no end record (killed?)" if state == "dead" else f"exit {bad.get('exit_code')}"
         return state, f"{what}, shard {k}/{total} {why}", bad, again or _rerun(bad["argv"])
 
-    reals = [r for k, r, start in found if k == "repack" and start >= window]
-    tries = [r for k, r, start in previews if k == "repack" and start >= window]
+    reals = [r for k, r, start in found if k == "repack" and start >= since(5)]
+    tries = [r for k, r, start in previews if k == "repack" and start >= since(5)]
+    checks = [r for k, r, start in found if k == "repack-check" and start >= since(5)]
+    failed_list = f"{rd}/repack-check.failed"
+
+    def checked(repacked, label):
+        """After a finished repack: the packing check (check_cmip7_packing on every file) must pass before the
+        milestone; the files it lists as not packed are repacked again (AGAIN=1), then checked again."""
+        later = [r for r in checks if r.get("start", "") >= repacked.get("start", "")]
+        if not later:
+            here = (f"tb sh -c ': > \"$2\"; find \"$1\" -name \"*.nc\" | while read -r f; do check_cmip7_packing \"$f\" "
+                    f"> /dev/null 2>&1 || echo \"$f\" >> \"$2\"; done; test ! -s \"$2\"' _ {w} {failed_list}")
+            put(5, "next", f"{label}: now check the packing of every file (check_cmip7_packing)", repacked,
+                alt(f"CHECK=1 {repack_shards or repack_job}" if repack_shards or repack_job else "", here))
+            return
+        group, total = repack_group(later)
+        if total and (pending := repack_shards_state(group, total, preview=False, check=True)):
+            put(5, *pending[:3], command=pending[3])
+            return
+        if not total and run_state(group[0], log) in ("running", "dead"):
+            from_run(5, group[0], "packing check")
+            return
+        bad = sum(len(Path(p).read_text().split("\n")) - 1 for p in Path(rd).glob("repack-check.failed*")) if work else 0
+        if any(run_state(r, log) != "ok" for r in group):
+            here = (f"tb sh -c 'sort -u \"$1\"/repack-check.failed* | xargs -d \"\\n\" -n 1 cmip7repack -o -z 2' _ {rd}")
+            put(5, "failed", f"packing check: {bad or 'some'} file{'s' if bad != 1 else ''} not packed ({failed_list}*): "
+                             "repack them again, then check again", group[-1],
+                alt(f"AGAIN=1 {repack_job}" if repack_job else "", here))
+        else:
+            put(5, "next", f"{label}, packing checked (every file packed): record the milestone", group[-1],
+                f"tb etb done {simu} fixed")
+
     if "fixed" in reached:
         put(5, "done", "milestone fixed", reached["fixed"])
     elif reals and (group := repack_group(reals))[1]:
@@ -1102,37 +1178,38 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         if pending:
             put(5, *pending[:3], command=pending[3])
         else:
-            put(5, "next", f"repacked ({group[1]} shards): record the milestone", group[0][-1],
-                f"tb etb done {simu} fixed")
+            checked(group[0][-1], f"repacked ({group[1]} shards)")
+    elif reals and run_state(reals[-1], log) == "ok":
+        checked(reals[-1], "repacked")
     elif reals:
         run = reals[-1]
-        from_run(5, run, "cmip7repack", ok=("next", "repacked: record the milestone", f"tb etb done {simu} fixed"))
+        from_run(5, run, "cmip7repack")
         if steps[5]["state"] in ("dead", "failed") and (repack_shards or repack_job):
             steps[5]["command"] = f"RESUME=1 {repack_shards}" if repack_shards else repack_job
     elif tries and (group := repack_group(tries))[1] and (pending := repack_shards_state(*group, preview=True)):
         put(5, *pending[:3], command=pending[3])
-    elif tries and (group[1] or previewed("repack")):
+    elif tries and (group[1] or previewed("repack", step=5)):
         put(5, "todo", "preview done: now for real, in place (-o)", command=alt(repack_shards or repack_job, repack("-o")))
     else:
         put(5, "todo", "preview first (-x)" + (", as jobs" if repack_shards else ""),
             command=alt(f"DRYRUN=1 {repack_shards}" if repack_shards else "", repack("-x")))
     if "linked" in reached:
         put(6, "done", f"milestone linked {reached['linked'].get('note') or ''}".strip(), reached["linked"])
-    elif (run := last("drs")[1]):
+    elif (run := last("drs", step=6)[1]):
         if "--link" not in run["argv"]:
             put(6, "failed", "esgdrs make upgrade WITHOUT --link: the files were moved out of WORK", run)
         else:
             from_run(6, run, "esgdrs make upgrade --link",
                      ok=("next", "linked: check a DRS file has 2 links (stat -L -c %h), then record it",
                          f"tb etb done {simu} linked --note v$VERSION"))
-    elif previewed("drs"):
+    elif previewed("drs", step=6):
         put(6, "todo", "tree checked (set DRS_SIMU from it): now for real, by hard link",
             command=f"tb esgdrs make upgrade -p $PROJECT --root $DRS_ROOT --version $VERSION --link {w}")
     else:
         put(6, "todo", "preview the DRS tree first", command=f"tb esgdrs make tree -p $PROJECT --root $DRS_ROOT {w}")
     final = f"{rd}/qa_final/qa_result_*[0-9a-f].json"
     # 7 final QA: the gate on the DRS, done when classify --final exits 0
-    kind, run = last("final-qa", "final-classify")
+    kind, run = last("final-qa", "final-classify", step=7)
     final_job = _job("FINAL_QA", simu)  # esgqa on the DRS then classify --final, as a job
     if kind == "final-qa":
         from_run(7, run, "final QA", ok=("next", "final QA done: the final gate",
@@ -1154,7 +1231,7 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
     # 8 mapfiles: one per dataset, flat in WORK/Mapfiles, for the publication
     mapdir = f"{w}/Mapfiles"
     mapfile_job = _job("MAPFILE", simu)
-    if (run := last("mapfile")[1]):
+    if (run := last("mapfile", step=8)[1]):
         maps = len(list(Path(mapdir).glob("*.map"))) if work else 0
         from_run(8, run, "esgmapfile make", ok=("done", f"{maps} mapfiles in {mapdir}"))
         if steps[8]["state"] == "dead" and mapfile_job:
@@ -1194,7 +1271,7 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
     current = active[-1] if active else next(
         (i for i in STEPS_RANGE if steps[i]["state"] not in ("done", "skipped")), None)
     # the operator went on past a blocked QA (something of steps 5-8 in the log): follow them, step 3 stays ✗
-    went_on = any(k in ("repack", "drs", "final-qa", "final-classify", "mapfile") and start >= window
+    went_on = any(k in ("repack", "drs", "final-qa", "final-classify", "mapfile") and start >= since(5)
                   for k, _, start in found + previews) or any(m in reached for m in ("fixed", "linked"))
     if current in (3, 4) and steps[3]["state"] == "failed" and went_on:
         current = next((i for i in range(5, len(STEPS) + 1) if steps[i]["state"] not in ("done", "skipped")), None)
@@ -1224,10 +1301,11 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
             # upstream finding) and go on; step 3 stays ✗ as a reminder
             if steps[3]["state"] == "failed" and current in (3, 4) and steps[5]["state"] in ("todo", "next"):
                 go_on = steps[5]["command"]
+    undo = _undo_commands(resets[-1] if resets else None, found, work, w, rd, simu)
     latest = max(reached.values(), key=lambda r: r["time"], default={})
     reset = resets[-1] if resets else None
     return {"simu": simu, "category": category, "current": current, "next": next_action, "command": command,
-            "alternative": alternative, "go_on": go_on,
+            "alternative": alternative, "go_on": go_on, "undo": undo,
             "milestone": latest.get("milestone"), "since": latest.get("time", "")[:10],
             "src": reached.get("copied", {}).get("src"),
             "src_removable_from": removable.isoformat() if removable else None,
@@ -1243,6 +1321,8 @@ def _status(info: dict) -> str:
     """One word for where a simulation stands, from its current step: RUNNING, DEAD, BLOCKED, TO DO, WAITING..."""
     if info["category"] in ("done", "abandoned"):
         return info["category"].upper()
+    if info.get("undo"):
+        return "UNDO"
     state = info["steps"][info["current"] - 1]["state"] if info["current"] else "done"
     return {"running": "RUNNING", "dead": "DEAD", "failed": "BLOCKED", "waiting": "WAITING"}.get(state, "TO DO")
 
@@ -1250,14 +1330,18 @@ def _status(info: dict) -> str:
 def _command_lines(info: dict) -> list[str]:
     """The commands to run, each under its title, the usual one last (the line to copy when all is normal): going
     on past a blocked QA, then the same step without a job, then the next command. One command alone: as is."""
+    lines = []
+    if info.get("undo"):  # restart --from N: what the later steps left, before doing them again
+        lines.append(f"first undo what the later steps left ({info.get('reset') or 'restart'}):")
+        lines += [f"  {command}" for command in info["undo"]]
     choices = [(title, info.get(key)) for title, key in (
         ("if you decide to go on (your call):", "go_on"),
         ("without a job (a short step, on the login node):", "alternative"),
     ) if info.get(key)]
-    if not choices:
+    if not choices and not lines:
         return [info["command"]] if info["command"] else []
-    lines = []
-    for title, command in [*choices, ("next, if everything is normal:", info["command"])]:
+    last = "then:" if info.get("undo") and not choices else "next, if everything is normal:"
+    for title, command in [*choices, (last, info["command"])]:
         if command:
             lines += [title, f"  {command}"]
     return lines
@@ -1453,7 +1537,7 @@ def abandon_command(
 @app.command("restart")
 def restart_command(
     simu: Annotated[str, typer.Argument(help="simulation name, as used by etb copy")],
-    from_step: Annotated[int, typer.Option("--from", help="1: from the copy; 3: from QA")],
+    from_step: Annotated[int, typer.Option("--from", help="1: the copy; 3: QA; 5: repack; 6: DRS; 7: final QA; 8: mapfiles")],
     log: LogOption = DEFAULT_LOG,
     note: Annotated[str | None, typer.Option(help="why")] = None,
     delete: DeleteOption = False,
@@ -1466,15 +1550,26 @@ def restart_command(
               With --delete, WORK and RUN are removed; then run etb copy SRC WORK again.
     --from 3  from QA, keeping the copy and the deduplication. With --delete, the QA iterations are
               removed from RUN (qa_*, fixplan_*, fixlog*). WORK is kept: fixes already applied stay.
-    SRC is never touched. Refused once the simulation is linked into the DRS: for a new version of a
-    published simulation, use etb reopen."""
-    if from_step not in (1, 3):
-        typer.echo("etb: --from is 1 (the copy) or 3 (QA)", err=True)
+    --from 5|6|7|8  from the repack, the DRS, the final QA or the mapfiles, keeping the steps before (a repack to
+              redo, a DRS made too early...). What the later steps left on disk is not removed here: etb todo
+              gives the commands first (remove the DRS of this simulation, set qa_final and Mapfiles aside),
+              until each step is redone.
+    SRC is never touched. --from 1 or 3 is refused once the simulation is linked into the DRS (--from 5 or 6:
+    the DRS is removed first). Refused once published: unpublish it on ESGF first, then etb reopen."""
+    if from_step not in (1, 3, 5, 6, 7, 8):
+        typer.echo("etb: --from is 1 (copy), 3 (QA), 5 (repack), 6 (DRS), 7 (final QA) or 8 (mapfiles)", err=True)
+        raise typer.Exit(2)
+    if delete and from_step >= 5:
+        typer.echo("etb: --delete is for --from 1 or 3; from step 5 on, etb todo gives the commands to undo", err=True)
         raise typer.Exit(2)
     records, info = _known(simu, log)
     steps = {s["step"]: s for s in info["steps"]}
-    if steps[6]["state"] == "done":
-        typer.echo(f"etb: {simu} is linked into the DRS: use etb reopen {simu} for a new version", err=True)
+    if steps[9]["state"] == "done":
+        typer.echo(f"etb: {simu} is published: unpublish it on ESGF first, then etb reopen {simu}", err=True)
+        raise typer.Exit(2)
+    if steps[6]["state"] == "done" and from_step < 5:
+        typer.echo(f"etb: {simu} is linked into the DRS: --from 5 or 6 (the DRS is removed first), or etb reopen "
+                   f"{simu} for a new version", err=True)
         raise typer.Exit(2)
     if from_step == 1 and steps[10]["state"] == "done":
         typer.echo(f"etb: the source of {simu} was removed: nothing to copy again", err=True)

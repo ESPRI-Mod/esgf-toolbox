@@ -400,6 +400,9 @@ def test_todo_follows_the_qa_fix_loop_and_ignores_previews(tmp_path):
     info, s = steps(log)
     assert s[5]["state"] == "next" and "cmip7repack -o -z 2' _ " + WORK in info["command"]
     run_line(log, "2026-11-07", ["sh", "-c", "find $1 | xargs -0 cmip7repack -o", "_", WORK])
+    info, s = steps(log)   # repacked: the packing check before the milestone
+    assert "now check the packing" in s[5]["detail"] and "check_cmip7_packing" in info["command"]
+    run_line(log, "2026-11-08", ["sh", "-c", "find $1 | ... check_cmip7_packing ...", "_", WORK, f"{RUN_DIR}/repack-check.failed"])
     assert todo_json(log, "SIM01")["command"] == "tb etb done SIM01 fixed"
 
 
@@ -419,6 +422,8 @@ def test_the_real_repack_as_a_job_when_the_site_has_one(tmp_path, monkeypatch):
     info, s = steps(log)
     assert s[5]["state"] == "failed" and info["command"] == "SIMU=SIM01 ccc_msub /s/repack-job.sh"
     run_line(log, "2026-11-06", real)
+    assert todo_json(log, "SIM01")["command"] == "CHECK=1 SIMU=SIM01 ccc_msub /s/repack-job.sh"
+    run_line(log, "2026-11-07", ["sh", "-c", "... check_cmip7_packing ...", "_", f"{RUN_DIR}/repack-check.list", "16"])
     assert todo_json(log, "SIM01")["command"] == "tb etb done SIM01 fixed"
 
 
@@ -467,9 +472,42 @@ def test_the_repack_preview_and_real_run_over_shards(tmp_path, monkeypatch):
     assert info["command"] == "SHARD=2/2 RESUME=1 SIMU=SIM01 ccc_msub /s/repack-job.sh"
     repack_shard(log, "2026-11-06", 2, 2, run_id="o2b")
     info, s = steps(log)
-    assert "repacked (2 shards): record the milestone" in s[5]["detail"]
-    assert info["command"] == "tb etb done SIM01 fixed"
+    assert "repacked (2 shards): now check the packing" in s[5]["detail"]
+    assert info["command"] == "CHECK=1 SIMU=SIM01 SHARDS=auto bash /s/repack-job.sh"
 
+
+
+def check_shard(log, day, k, total, *, run_id, exit_code=0):
+    """One shard of repack-job.sh CHECK=1 as recorded: check_cmip7_packing on each file of its list."""
+    argv = ["sh", "-c", 'list=$1 cores=$2 one=$3 failed=$4; ... sh -c "$one" "$failed" < "$list"; test ! -s "$failed"', "_",
+            f"{RUN_DIR}/repack-check.list.shard-{k}of{total}", "16",
+            'check_cmip7_packing "$1" > /dev/null 2>&1 || echo "$1" >> "$0"', f"{RUN_DIR}/repack-check.failed.shard-{k}of{total}"]
+    run_line(log, day, argv, exit_code=exit_code, run_id=run_id)
+
+
+def test_the_repack_is_checked_and_the_unpacked_files_repacked_again(tmp_path, monkeypatch):
+    """scen7-h: files in the DRS that were never repacked; the check catches them before the DRS."""
+    log = tmp_path / "runs.jsonl"
+    clean_qa(log, monkeypatch)
+    repack_shard(log, "2026-11-05", 1, 1, run_id="o1")
+    info, s = steps(log)
+    assert "repacked (1 shards): now check the packing" in s[5]["detail"]
+    check_shard(log, "2026-11-06", 1, 2, run_id="c1", exit_code=1)               # files not packed
+    info, s = steps(log)
+    assert s[5]["state"] == "next" and "packing check, shard 2/2 still to run" in s[5]["detail"]
+    check_shard(log, "2026-11-06", 2, 2, run_id="c2")
+    info, s = steps(log)
+    assert s[5]["state"] == "failed" and "not packed" in s[5]["detail"] and "repack them again" in s[5]["detail"]
+    assert info["command"] == "AGAIN=1 SIMU=SIM01 ccc_msub /s/repack-job.sh"
+    assert "repack-check.failed* | xargs" in info["alternative"]
+    run_line(log, "2026-11-07", ["sh", "-c", 'list=$1 ...; xargs ... cmip7repack "$option" "$@" < "$list"', "_",
+                                 f"{RUN_DIR}/repack-again.list", "16", "-o", "-z", "2"], run_id="a1")
+    info, s = steps(log)
+    assert "repacked: now check the packing" in s[5]["detail"]                   # checked again
+    check_shard(log, "2026-11-08", 1, 1, run_id="c3")
+    info, s = steps(log)
+    assert "packing checked (every file packed): record the milestone" in s[5]["detail"]
+    assert info["command"] == "tb etb done SIM01 fixed"
 
 def test_a_killed_repack_preview_shard_is_run_again(tmp_path, monkeypatch):
     log = tmp_path / "runs.jsonl"
@@ -732,6 +770,80 @@ def cli(log, *args):
     return runner.invoke(etb.app, [*args, "--log", str(log)])
 
 
+
+DRS_NAME = "ta_tpt-al-hxy-u_6hr_glb_g111_IPSL-CM6-ESMCO2_scen7-h_r1i1p1f1_202201010600-202701010000.nc"
+
+
+def drs_simulation(tmp_path):
+    """SIM01 through the DRS (a hard link per WORK file), the final QA and the mapfiles, before any restart."""
+    log, _src, work, run_dir = layout(tmp_path)
+    atm = work / "CMIP7" / "ATM"
+    atm.mkdir(parents=True)
+    (atm / DRS_NAME).write_text("data")
+    root = tmp_path / "drs"
+    sim = root / "MIP-DRS7/CMIP7/ScenarioMIP/IPSL/IPSL-CM6-ESMCO2/scen7-h/r1i1p1f1"
+    files = sim / "glb/6hr/ta/tpt-al-hxy-u/g111/files/d20261130"
+    files.mkdir(parents=True)
+    os.link(atm / DRS_NAME, files / DRS_NAME)
+    w = str(work)
+    run_line(log, "2026-11-02", ["esgf-fix-tool", "deduplicate", w, "--only-under", w])
+    run_line(log, "2026-11-03", ["esgqa", "-o", f"{run_dir}/qa_1", w])
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "classify", f"{run_dir}/qa_1/r.json"])     # clean
+    milestone_line(log, "SIM01", "fixed", "2026-11-04")
+    run_line(log, "2026-11-05", ["esgdrs", "make", "upgrade", "-p", "cmip7", "--root", str(root), "--version",
+                                 "20261130", "--link", w])
+    milestone_line(log, "SIM01", "linked", "2026-11-05")
+    (run_dir / "qa_final").mkdir()
+    (run_dir / "qa_final" / "qa_result_f_abc.json").write_text("{}")
+    run_line(log, "2026-11-06", ["esgqa", "-b", "/files/", "-o", f"{run_dir}/qa_final", str(sim)])
+    (work / "Mapfiles").mkdir()
+    (work / "Mapfiles" / "x.map").write_text("")
+    run_line(log, "2026-11-07", ["esgmapfile", "make", "-p", "cmip7", "--directory", str(sim), "--outdir",
+                                 f"{w}/Mapfiles"])
+    return log, work, run_dir, root, sim, files
+
+
+def test_restart_from_the_repack_gives_the_undo_commands_first(tmp_path):
+    """scen7-h: in the DRS without a real repack; the QA loop stays done, the DRS and what came after goes."""
+    log, work, run_dir, _root, sim, _files = drs_simulation(tmp_path)
+    assert cli(log, "restart", "SIM01", "--from", "5", "--note", "not repacked").exit_code == 0
+    info, s = steps(log)
+    assert s[3]["state"] == "done" and s[5]["state"] == "next" and s[6]["state"] == "todo"
+    assert info["current"] == 5 and len(info["undo"]) == 3
+    drs, qa, maps = info["undo"]
+    assert drs.startswith(f'test -z "$(find {sim} -type f -links 1 | head -1)" && rm -rf {sim}')
+    assert f"mv {run_dir}/qa_final {run_dir}/qa_final.before-" in qa and f"mv {work}/Mapfiles" in maps
+    detail = cli(log, "todo", "SIM01").output
+    assert "first undo what the later steps left (restarted from step 5" in detail and "then:" in detail
+    assert "UNDO" in cli(log, "todo").output
+    for command in info["undo"]:                                   # they work as given
+        subprocess.run(command.split("   #")[0], shell=True, check=True)
+    assert not sim.exists() and (work / "CMIP7" / "ATM" / DRS_NAME).read_text() == "data"
+    assert not (run_dir / "qa_final").exists() and not (work / "Mapfiles").exists()
+    assert todo_json(log, "SIM01")["undo"] == []                    # nothing left to undo
+
+
+def test_the_drs_undo_refuses_a_file_that_lost_its_work_link_and_ends_once_redone(tmp_path):
+    log, work, _run_dir, root, sim, files = drs_simulation(tmp_path)
+    (files / "only_in_the_drs.nc").write_text("data")               # e.g. repacked in WORK after the DRS
+    cli(log, "restart", "SIM01", "--from", "6")
+    info, s = steps(log)
+    assert s[5]["state"] == "done" and info["current"] == 6
+    drs = info["undo"][0]
+    assert subprocess.run(drs.split("   #")[0], shell=True).returncode != 0 and sim.exists()
+    run_line(log, "2099-01-01", ["esgdrs", "make", "upgrade", "-p", "cmip7", "--root", str(root), "--version",
+                                 "20990101", "--link", str(work)])  # the DRS done again
+    assert not any("rm -rf" in command for command in todo_json(log, "SIM01")["undo"])
+
+
+def test_restart_refusals(tmp_path):
+    log, *_ = drs_simulation(tmp_path)
+    assert cli(log, "restart", "SIM01", "--from", "4").exit_code == 2
+    assert cli(log, "restart", "SIM01", "--from", "5", "--delete").exit_code == 2
+    milestone_line(log, "SIM01", "published", "2026-11-08")
+    result = cli(log, "restart", "SIM01", "--from", "5")
+    assert result.exit_code == 2 and "unpublish it on ESGF first" in result.output
+
 def test_abandon_hides_the_simulation_and_keeps_its_files_without_delete(tmp_path):
     log, _src, work, _run_dir = layout(tmp_path)
     result = cli(log, "abandon", "SIM01", "--note", "wrong simulation")
@@ -795,7 +907,7 @@ def test_restart_is_refused_once_linked_and_brings_an_abandoned_simulation_back(
     assert todo_json(log, "SIM01")["category"] == "current"
     milestone_line(log, "SIM01", "linked", "2099-01-01")   # after the restart
     result = cli(log, "restart", "SIM01", "--from", "3")
-    assert result.exit_code == 2 and "use etb reopen" in result.output
+    assert result.exit_code == 2 and "--from 5 or 6" in result.output and "etb reopen SIM01" in result.output
     assert cli(log, "abandon", "SIM09").exit_code == 2
 
 
