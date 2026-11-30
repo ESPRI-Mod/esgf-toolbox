@@ -330,7 +330,7 @@ def test_todo_warns_about_milestones_without_their_command(tmp_path):
         "published without a successful esgmapfile make in the log",
     ]
     text = runner.invoke(etb.app, ["todo", "--log", str(log), "--all"]).output
-    assert text.count("warning:") == 3
+    assert "[3 warnings]" in text and "warning:" not in text   # the warnings themselves: etb todo SIM01
 
 
 def test_todo_warnings_end_to_end_with_etb_run(tmp_path, manifest):
@@ -583,6 +583,27 @@ def test_a_dry_run_that_would_change_nothing_asks_for_a_decision(tmp_path, monke
                               "1 Unreviewed cell_methods for temperature ta): a decision or a rule is needed")
     assert info["command"] == f"tb0 esgf-fix-tool classify {RUN_DIR}/qa_1/qa_result_*[0-9a-f].json --show 30"
     assert "apply-job" not in info["command"] and not info["alternative"]
+
+
+def test_the_list_of_simulations_is_one_line_each_without_commands(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    for name, value in JOBS.items():
+        monkeypatch.setenv(name, value)
+    copied(log)                                                     # SIM01: deduplicate to do
+    milestone_line(log, "SIM02", "copied", "2026-11-01", work="/data/work/SIM02")
+    run_line(log, "2026-11-02", ["esgf-fix-tool", "deduplicate", "/data/work/SIM02", "--only-under", "/data/work/SIM02"])
+    run_line(log, "2026-11-02", ["esgqa", "-o", "/data/work/_runs/SIM02/qa_1", "/data/work/SIM02"])
+    run_line(log, "2026-11-02", ["esgf-fix-tool", "classify", "/data/work/_runs/SIM02/qa_1/r.json"], exit_code=20)
+    milestone_line(log, "SIM03", "copied", "2026-11-01", work="/data/work/SIM03")
+    unfinished_run(log, ["esgqa", "-o", "/data/work/_runs/SIM03/qa_1", "/data/work/SIM03"], "q3", heartbeat_age=10)
+    lines = runner.invoke(etb.app, ["todo", "--log", str(log)]).output.splitlines()
+    assert len(lines) == 4 and lines[-1] == "  details, commands and warnings: etb todo <SIMU>"
+    sim01, sim02, sim03 = lines[:3]
+    assert sim01.startswith("SIM01") and "TO DO" in sim01 and "step 2 deduplicate" in sim01
+    # SIM02: QA blocked (exit 20), the known fixes go on meanwhile
+    assert sim02.startswith("SIM02") and "TO DO" in sim02 and "step 4 fix" in sim02
+    assert sim03.startswith("SIM03") and "RUNNING" in sim03 and "IN PROGRESS" not in sim03
+    assert not any(token in "\n".join(lines[:3]) for token in (" tb ", "tb0 ", "ccc_msub", "SHARDS=", "-> "))
 
 def test_todo_shows_a_blocking_decision_and_a_move_without_link(tmp_path):
     log = tmp_path / "runs.jsonl"
