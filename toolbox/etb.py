@@ -626,6 +626,14 @@ def _plan_path(run: dict) -> str:
     return str(Path(run.get("cwd") or ".") / run["argv"][2]) if len(run["argv"]) > 2 else ""
 
 
+def _plan_size(path: str | None) -> int | None:
+    """The number of files of a fix plan, None if it cannot be read."""
+    try:
+        return len(json.loads(Path(path).read_text())["files"]) if path else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def _plan_progress(runs: list[dict], running: list[dict]) -> str:
     """'n/total files (p%), f failed, ~t left' over every apply run of one plan (shards, resumes): each run's
     own lines in its fixlog (etb_run_id), the latest record of a file winning. '' if unknown."""
@@ -840,6 +848,13 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         return here
 
     put(3, "todo", "QA iteration 1" + ("" if qa_job else " (big simulation: better as a job)"), command=qa(1))
+
+    def nothing_to_fix(n, source=None, applied=False):
+        """An empty plan: applying it changes nothing, and a new QA would find the same findings again."""
+        put(4, "failed", f"fix iteration {n}: the plan is empty{', nothing was fixed' if applied else ''} — "
+                         "nothing the tool can fix, a new QA would find the same: a decision or a rule is needed",
+            source, f"tb0 esgf-fix-tool classify {report(n)} --show 30")
+
     def shard_command(k, total, plan_path):
         if apply_job:
             return f"SHARD={k}/{total} RESUME=1 {apply_job}"
@@ -884,6 +899,9 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
                     all(_shard(r["argv"]) for r in running) else f"apply, fix iteration {n}")
             put(4, "running", f"{what} running since {running[0]['start'][:16].replace('T', ' ')}{suffix}",
                 running[0])
+            return
+        if complete and _plan_size(plan_path) == 0:
+            nothing_to_fix(n, last, applied=True)
             return
         if complete:
             failures = [r for r in (list(latest.values()) if total else [whole[-1]]) if states[r["run_id"]] != "ok"]
@@ -970,7 +988,10 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
                         else f"tb esgf-fix-tool plan {report(n)} -o {rd}/fixplan_{n}.json")
         elif kind == "plan" and state == "ok" and steps[4]["state"] == "next":
             plan, planned = _output(run["argv"]) or f"{rd}/fixplan_{n}.json", start
-            put(4, "next", f"fix iteration {n}: fixplan written, dry run first", run, apply(plan, dry=True))
+            if _plan_size(str(Path(run.get("cwd") or ".") / plan)) == 0:
+                nothing_to_fix(n, run)
+            else:
+                put(4, "next", f"fix iteration {n}: fixplan written, dry run first", run, apply(plan, dry=True))
         elif kind == "apply":
             applies.append(run)
     settle(applies, n)
@@ -1007,7 +1028,9 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
                 counts, reasons = _run_summary(dries)
                 tally = (f"{sum(counts.values())} files: would change {counts['change']} · nothing to change "
                          f"{counts['nothing']} · refused {counts['refused']}" + (f" ({reasons})" if reasons else ""))
-                if counts["refused"] and not counts["change"]:
+                if not sum(counts.values()) and _plan_size(_plan_path(dries[-1])) == 0:
+                    nothing_to_fix(n)
+                elif counts["refused"] and not counts["change"]:
                     # the known fixes do not go through on these files: applying would change nothing
                     put(4, "failed", f"fix iteration {n}: dry run done, nothing would change — {tally}: "
                                      "a decision or a rule is needed", None,
