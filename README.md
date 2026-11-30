@@ -288,7 +288,7 @@ incoming netCDF files
 1. QA/QC (compliance-checker)     -- validate against project standards
     |
     v
-2. Repack (cmip7repack)           -- CMIP7 only: rechunk + compress
+2. Repack (cmip7repack -z 2)      -- CMIP7 only: rechunk + compress (zlib level 2; cmip7repack default: 4)
     |
     v
 3. DRS tree (esgdrs)              -- organize into standard directory structure

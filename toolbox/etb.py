@@ -1047,7 +1047,8 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
 
     # 5-8: confirmed by milestones; the log says how far the step went before that
     def repack(option):
-        return f"tb sh -c 'find \"$1\" -name \"*.nc\" -print0 | xargs -0 cmip7repack {option}' _ {w}"
+        # -z 2: the zlib level of repack-job.sh (cmip7repack's default is 4: smaller files, slower)
+        return f"tb sh -c 'find \"$1\" -name \"*.nc\" -print0 | xargs -0 cmip7repack {option} -z 2' _ {w}"
 
     repack_job = _job("REPACK", simu)  # the real run (-o) as a job, files in parallel
     # over several jobs, run on the login node: the preview (DRYRUN=1, cmip7repack -x) and the real run
