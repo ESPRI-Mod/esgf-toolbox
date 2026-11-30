@@ -623,6 +623,47 @@ def test_a_dry_run_that_would_change_nothing_asks_for_a_decision(tmp_path, monke
     assert "apply-job" not in info["command"] and not info["alternative"]
 
 
+def test_an_empty_plan_stops_the_qa_fix_loop(tmp_path, monkeypatch):
+    """FT-1pctCO2 iteration 5: classify exit 20, the plan has 0 files: no dry run, no apply, no new QA."""
+    log = tmp_path / "runs.jsonl"
+    for name, value in JOBS.items():
+        monkeypatch.setenv(name, value)
+    plan = sharded_iteration(tmp_path, log, total=0)
+    run_line(log, "2026-11-02", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"], exit_code=20)
+    look = f"tb0 esgf-fix-tool classify {RUN_DIR}/qa_1/qa_result_*[0-9a-f].json --show 30"
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "plan", f"{RUN_DIR}/qa_1/r.json", "-o", plan])
+    info, s = steps(log)
+    assert s[3]["state"] == "failed" and s[4]["state"] == "failed" and info["current"] == 4
+    assert s[4]["detail"].startswith("fix iteration 1: the plan is empty — nothing the tool can fix")
+    assert info["command"] == look and "apply-job" not in info["command"] and not info["alternative"]
+    assert info["go_on"] == "DRYRUN=1 SIMU=SIM01 SHARDS=auto bash /s/repack-job.sh"   # still the operator's call
+    # the dry run done anyway (an older apply-job.sh): still nothing to do for real
+    fixlog = tmp_path / "fixlog.dry-run.jsonl"
+    fixlog.write_text("")
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "apply", plan, "--only-under", WORK, "--dry-run",
+                                 "--fixlog", str(fixlog)], run_id="d1")
+    info, s = steps(log)
+    assert s[4]["state"] == "failed" and info["command"] == look
+    # applied for real anyway: no QA iteration 2, it would find the same
+    run_line(log, "2026-11-04", ["esgf-fix-tool", "apply", plan, "--only-under", WORK,
+                                 "--fixlog", str(tmp_path / "fixlog.jsonl")], run_id="a1")
+    info, s = steps(log)
+    assert s[4]["state"] == "failed" and "nothing was fixed" in s[4]["detail"] and info["command"] == look
+    assert "QA iteration 2" not in s[3]["detail"]
+
+
+def test_a_plan_with_files_still_goes_to_the_dry_run(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    for name, value in JOBS.items():
+        monkeypatch.setenv(name, value)
+    plan = sharded_iteration(tmp_path, log, total=0)
+    run_line(log, "2026-11-02", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"], exit_code=20)
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "plan", f"{RUN_DIR}/qa_1/r.json", "-o", plan])
+    Path(plan).write_text(json.dumps({"files": {"/f0.nc": []}}))   # a plan with something: the dry run first
+    info, s = steps(log)
+    assert s[4]["state"] == "next" and info["command"] == "DRYRUN=1 SIMU=SIM01 SHARDS=auto bash /s/apply-job.sh"
+
+
 def test_the_list_of_simulations_is_one_line_each_without_commands(tmp_path, monkeypatch):
     log = tmp_path / "runs.jsonl"
     for name, value in JOBS.items():
