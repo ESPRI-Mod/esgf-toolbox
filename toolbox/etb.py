@@ -484,6 +484,21 @@ EVIDENCE = {
 EVIDENCE_TOOL = {"fixed": "esgf-fix-tool", "linked": "esgdrs", "published": "esgmapfile"}
 
 
+def _layout_warnings(work: str | None) -> list[str]:
+    """WORK keeps the source's layout, one folder per model component: WORK/CMIP7/<realm>/*.nc (ATM, OCE, SRF...).
+    The rules limited to a realm, and the final QA (the realm of a DRS file comes from its WORK folder), need it:
+    files directly in WORK/CMIP7/ are said, before they reach the DRS."""
+    base = Path(work) / "CMIP7" if work else None
+    try:
+        flat = sum(1 for entry in os.scandir(base) if entry.is_file() and entry.name.endswith(".nc")) if base else 0
+    except OSError:  # WORK not there (removed, another machine): nothing to say
+        return []
+    if not flat:
+        return []
+    return [f"{flat} file{'s' if flat > 1 else ''} directly in {base}/, not in a realm folder (ATM, OCE, SRF...): "
+            "the rules limited to a realm do not apply to them; put them back in their folder (mv keeps the DRS links)"]
+
+
 def missing_evidence(records: list[dict], runs: list[dict], window: str = "") -> list[str]:
     """Milestones with no matching successful command in the log, e.g. 'linked' but no esgdrs --link run.
     A command counts when it ran between the previous milestone and this one; apply and esgdrs must also
@@ -1217,7 +1232,7 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
             "src_removable_from": removable.isoformat() if removable else None,
             "reopened": window[:10] or None, "reset": _reset_text(reset),
             "work": reached.get("copied", {}).get("work"), "steps": list(steps.values()),
-            "warnings": missing_evidence([r for r in reached.values()], runs, window)}
+            "warnings": missing_evidence([r for r in reached.values()], runs, window) + _layout_warnings(work)}
 
 
 STEPS_RANGE = range(1, len(STEPS) + 1)

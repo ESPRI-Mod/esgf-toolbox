@@ -129,6 +129,9 @@ FT-1pctCO2-CO2conc-01            ✓✓✓✓▶·····  TO DO     step 5 rep
 Without a simulation, `etb todo` is the summary: one line per simulation, its steps, one word for where it stands
 (RUNNING, DEAD, BLOCKED, TO DO, WAITING) and the current step, cut to the terminal's width; a simulation with
 warnings says how many (`[2 warnings]`). The commands and the warnings themselves are in `etb todo <SIMU>`.
+Among the warnings: NetCDF files directly in `WORK/CMIP7/`, out of the source's realm folders (`ATM/`, `OCE/`,
+`SRF/`…): the rules limited to a realm do not apply to them, and the final QA cannot tell their realm from WORK. A
+`mv` back into their folder keeps the DRS hard links.
 
 In `etb todo <SIMU>`, under the steps, is the command to run next, ready to copy-paste. It names that simulation's own SRC, WORK
 and RUN (`<work dir>/_runs/SIMU`), since the shell's `$WORK` may be another simulation's, writes out the QA tests
