@@ -1381,3 +1381,24 @@ def test_a_new_classify_after_a_rule_release_restarts_the_fixes(tmp_path, monkey
     info, s = steps(log)
     assert s[3]["state"] == "done" and s[4]["state"] == "next"
     assert info["command"] == "DRYRUN=1 SIMU=SIM01 SHARDS=auto bash /s/apply-job.sh"
+
+
+def test_a_blocked_fix_step_asks_for_a_recorded_classify_with_a_newer_image(tmp_path, monkeypatch):
+    """amip iteration 5 blocked, then a new image (esgf-fix-tool 0.22.0): tb0 classify said exit 10, but etb todo
+    never saw it and kept asking for tb0. With a newer image than the blocking classify's, the classify is recorded."""
+    log = tmp_path / "runs.jsonl"
+    for name, value in JOBS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(etb, "_image", lambda: {"build_id": "old"})
+    plan = sharded_iteration(tmp_path, log, total=0)
+    run_line(log, "2026-11-02", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"], exit_code=20)
+    lines = log.read_text().splitlines()
+    start = json.loads(lines[-2])
+    start["image"] = {"build_id": "old"}
+    log.write_text("\n".join(lines[:-2] + [json.dumps(start), lines[-1]]) + "\n")
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "plan", f"{RUN_DIR}/qa_1/r.json", "-o", plan])
+    look = f"esgf-fix-tool classify {RUN_DIR}/qa_1/qa_result_*[0-9a-f].json"
+    assert steps(log)[0]["command"] == f"tb0 {look} --show 30"           # same image: only a look
+    monkeypatch.setattr(etb, "_image", lambda: {"build_id": "new"})
+    info, s = steps(log)
+    assert s[4]["state"] == "failed" and info["command"] == f"tb {look} --show 30"   # recorded: todo goes on

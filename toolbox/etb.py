@@ -895,6 +895,15 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
     def classify(k):
         return f"tb esgf-fix-tool classify {report(k)}" + (f" --previous {report(k - 1)}" if k > 1 else "")
 
+    def look(k):
+        """The command to read a blocking classify. tb0 (not recorded) with the same image; with a newer image
+        (a new esgf-fix-tool, new rules), the recorded classify: etb todo then goes on with what it says."""
+        now = (_image() or {}).get("build_id")
+        then = ((latest_classify or {}).get("image") or {}).get("build_id")
+        if now and now != then:
+            return f"{classify(k)} --show 30"
+        return f"tb0 esgf-fix-tool classify {report(k)} --show 30"
+
     apply_job = _job("APPLY", simu)  # writes the plan if needed, then applies it (DRYRUN=1: dry run)
     # the same over several jobs: run on the login node, it writes the plan if needed and submits the shards
     shards_job = _job("APPLY_SHARDS", simu)
@@ -914,7 +923,7 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         """An empty plan: applying it changes nothing, and a new QA would find the same findings again."""
         put(4, "failed", f"fix iteration {n}: the plan is empty{', nothing was fixed' if applied else ''} — "
                          "nothing the tool can fix, a new QA would find the same: a decision or a rule is needed",
-            source, f"tb0 esgf-fix-tool classify {report(n)} --show 30")
+            source, look(n))
 
     def shard_command(k, total, plan_path):
         if apply_job:
@@ -1004,7 +1013,7 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
             put(4, "failed", f"apply, fix iteration {n}: exit {last.get('exit_code')}, some files failed{suffix}",
                 last, f"grep '\"status\": \"failed\"' {rd}/fixlog*.jsonl | tail -3")
 
-    n, plan, planned, applies = 0, None, "", []
+    n, plan, planned, applies, latest_classify = 0, None, "", [], None
     for kind, run, start in found:
         if start < since(3) or kind not in ("qa", "classify", "plan", "apply"):
             continue
@@ -1022,6 +1031,7 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
             if state == "ok" and steps[4]["state"] == "next":
                 put(4, "todo", "")
         elif kind == "classify":
+            latest_classify = run
             n = int(number.group(1)) if number else n
             code = run.get("exit_code")
             if state not in ("running", "dead"):  # a new classify (new rules): an older plan and its dry runs are past
@@ -1042,7 +1052,7 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
                         f"tb esgf-fix-tool plan {report(n)} -o {rd}/fixplan_{n}.json")
             else:
                 put(3, "failed", f"iteration {n}: classify exit {code}, {DECISIONS.get(code, 'error')}"
-                                 f"{_classify_summary(run)}", run, f"tb0 esgf-fix-tool classify {report(n)} --show 30")
+                                 f"{_classify_summary(run)}", run, look(n))
                 if code in (20, 21, 40):  # what the tool knows can be fixed meanwhile (not 30: the fixes don't work)
                     put(4, "next", f"fix iteration {n}: meanwhile, the fixable findings: "
                                    + (f"plan + dry run, as {'jobs' if shards_job else 'a job'}"
@@ -1096,8 +1106,7 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
                 elif counts["refused"] and not counts["change"]:
                     # the known fixes do not go through on these files: applying would change nothing
                     put(4, "failed", f"fix iteration {n}: dry run done, nothing would change — {tally}: "
-                                     "a decision or a rule is needed", None,
-                        f"tb0 esgf-fix-tool classify {report(n)} --show 30")
+                                     "a decision or a rule is needed", None, look(n))
                 else:
                     put(4, "next", f"fix iteration {n}: dry run done — {tally}"
                                    + (": the refused files stay for the next QA" if counts["refused"] else "")
@@ -1247,8 +1256,9 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         put(7, "done", f"final gate passed (classify --final exit 0){_classify_summary(run)}", run)
     elif kind == "final-classify":
         code = run.get("exit_code")
+        newer = (_image() or {}).get("build_id") not in (None, (run.get("image") or {}).get("build_id"))
         put(7, "failed", f"classify --final exit {code}, {DECISIONS.get(code, 'error')}{_classify_summary(run)}", run,
-            f"tb0 esgf-fix-tool classify {final} --final --show 30")
+            f"{'tb' if newer else 'tb0'} esgf-fix-tool classify {final} --final --show 30")
     else:
         put(7, "todo", "final QA on the DRS", command=alt(final_job, f"tb esgqa {QA_TESTS} -b /files/ -o {rd}/qa_final $DRS_SIMU"
                                                           + (f" && tb esgf-fix-tool classify {rd}/qa_final/qa_result_*[0-9a-f].json --final"
