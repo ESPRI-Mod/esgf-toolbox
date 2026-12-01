@@ -620,7 +620,7 @@ def test_a_dry_run_that_would_change_nothing_asks_for_a_decision(tmp_path, monke
     assert s[4]["detail"] == ("fix iteration 1: dry run done, nothing would change — 4 files: would change 0 · "
                               "nothing to change 1 · refused 3 (2 Unreviewed climatological time semantics · "
                               "1 Unreviewed cell_methods for temperature ta): a decision or a rule is needed")
-    assert info["command"] == f"tb0 esgf-fix-tool classify {RUN_DIR}/qa_1/qa_result_*[0-9a-f].json --show 30"
+    assert info["command"] == f"tb esgf-fix-tool classify {RUN_DIR}/qa_1/qa_result_*[0-9a-f].json --show 30"
     assert "apply-job" not in info["command"] and not info["alternative"]
 
 
@@ -631,7 +631,7 @@ def test_an_empty_plan_stops_the_qa_fix_loop(tmp_path, monkeypatch):
         monkeypatch.setenv(name, value)
     plan = sharded_iteration(tmp_path, log, total=0)
     run_line(log, "2026-11-02", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"], exit_code=20)
-    look = f"tb0 esgf-fix-tool classify {RUN_DIR}/qa_1/qa_result_*[0-9a-f].json --show 30"
+    look = f"tb esgf-fix-tool classify {RUN_DIR}/qa_1/qa_result_*[0-9a-f].json --show 30"
     run_line(log, "2026-11-03", ["esgf-fix-tool", "plan", f"{RUN_DIR}/qa_1/r.json", "-o", plan])
     info, s = steps(log)
     assert s[3]["state"] == "failed" and s[4]["state"] == "failed" and info["current"] == 4
@@ -995,7 +995,7 @@ def test_todo_gives_the_command_of_every_later_step(tmp_path, monkeypatch):
     run_line(log, "2026-11-08", ["esgqa", "-o", f"{RUN_DIR}/qa_final", "/drs/MIP-DRS7/x"])
     assert command() == f"tb esgf-fix-tool classify {RUN_DIR}/qa_final/qa_result_*[0-9a-f].json --final"
     run_line(log, "2026-11-08", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_final/r.json", "--final"], exit_code=20)
-    assert command().startswith("tb0 esgf-fix-tool classify") and command().endswith("--final --show 30")
+    assert command().startswith("tb esgf-fix-tool classify") and command().endswith("--final --show 30")
     run_line(log, "2026-11-09", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_final/r.json", "--final"])
     assert command() == f"tb esgmapfile make -p $PROJECT --directory $DRS_SIMU --outdir {WORK}/Mapfiles --max-processes 8"
     assert todo_json(log, "SIM01")["current"] == 8
@@ -1275,7 +1275,7 @@ def test_no_change_stays_on_the_qa_step(tmp_path):
     log = tmp_path / "runs.jsonl"
     classified(tmp_path, log, 30)          # the fixes don't work: no point running them again
     info, s = steps(log)
-    assert info["current"] == 3 and s[4]["state"] == "todo" and info["command"].startswith("tb0 esgf-fix-tool classify")
+    assert info["current"] == 3 and s[4]["state"] == "todo" and info["command"].startswith("tb esgf-fix-tool classify")
 
 
 def test_shards_that_ended_with_failed_files_finish_the_iteration(tmp_path):
@@ -1384,25 +1384,86 @@ def test_a_new_classify_after_a_rule_release_restarts_the_fixes(tmp_path, monkey
     assert info["command"] == "DRYRUN=1 SIMU=SIM01 SHARDS=auto bash /s/apply-job.sh"
 
 
-def test_a_blocked_fix_step_asks_for_a_recorded_classify_with_a_newer_image(tmp_path, monkeypatch):
-    """amip iteration 5 blocked, then a new image (esgf-fix-tool 0.22.0): tb0 classify said exit 10, but etb todo
-    never saw it and kept asking for tb0. With a newer image than the blocking classify's, the classify is recorded."""
+def facts_line(log, facts):
+    """The facts etb run saves in the end record of the last run of the log."""
+    lines = log.read_text().splitlines()
+    end = json.loads(lines[-1])
+    end["facts"] = facts
+    log.write_text("\n".join(lines[:-1] + [json.dumps(end)]) + "\n")
+
+
+def blocked_on_an_empty_plan(tmp_path, log, rules):
+    plan = sharded_iteration(tmp_path, log, total=0)
+    run_line(log, "2026-11-02", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"], exit_code=20)
+    facts_line(log, {"rules": rules})
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "plan", f"{RUN_DIR}/qa_1/r.json", "-o", plan])
+    facts_line(log, {"plan": plan, "rules": rules, "files": 0})
+    return plan
+
+
+def test_a_blocked_fix_step_asks_for_a_recorded_classify(tmp_path, monkeypatch):
+    """amip iteration 5: tb0 classify said exit 10 with the new image, but etb todo never saw it (tb0 records
+    nothing) and gave tb0 again, in a circle. The look is recorded now; with the same rules, it changes nothing."""
     log = tmp_path / "runs.jsonl"
     for name, value in JOBS.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(etb, "_image", lambda: {"build_id": "old"})
-    plan = sharded_iteration(tmp_path, log, total=0)
-    run_line(log, "2026-11-02", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"], exit_code=20)
-    lines = log.read_text().splitlines()
-    start = json.loads(lines[-2])
-    start["image"] = {"build_id": "old"}
-    log.write_text("\n".join(lines[:-2] + [json.dumps(start), lines[-1]]) + "\n")
-    run_line(log, "2026-11-03", ["esgf-fix-tool", "plan", f"{RUN_DIR}/qa_1/r.json", "-o", plan])
-    look = f"esgf-fix-tool classify {RUN_DIR}/qa_1/qa_result_*[0-9a-f].json"
-    assert steps(log)[0]["command"] == f"tb0 {look} --show 30"           # same image: only a look
-    monkeypatch.setattr(etb, "_image", lambda: {"build_id": "new"})
+    monkeypatch.setattr(etb, "_rules_digest", lambda: "R1")
+    blocked_on_an_empty_plan(tmp_path, log, "R1")
+    look = f"tb esgf-fix-tool classify {RUN_DIR}/qa_1/qa_result_*[0-9a-f].json --show 30"
     info, s = steps(log)
-    assert s[4]["state"] == "failed" and info["command"] == f"tb {look} --show 30"   # recorded: todo goes on
+    assert s[4]["state"] == "failed" and info["command"] == look
+    # the look, recorded, with the same rules: the empty plan still holds, no plan + dry run again (no loop)
+    run_line(log, "2026-11-04", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json", "--show", "30"], exit_code=20)
+    facts_line(log, {"rules": "R1"})
+    info, s = steps(log)
+    assert s[4]["state"] == "failed" and "the plan is empty" in s[4]["detail"] and info["command"] == look
+    # a new image, new rules: classify (recorded) says exit 10, the plan of the old rules is past
+    monkeypatch.setattr(etb, "_rules_digest", lambda: "R2")
+    run_line(log, "2026-11-05", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json", "--show", "30"], exit_code=10)
+    facts_line(log, {"rules": "R2"})
+    info, s = steps(log)
+    assert s[3]["state"] == "done" and s[4]["state"] == "next"
+    assert info["command"] == "DRYRUN=1 SIMU=SIM01 SHARDS=auto bash /s/apply-job.sh"
+
+
+def test_a_plan_written_with_other_rules_is_written_again(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    for name, value in JOBS.items():
+        monkeypatch.setenv(name, value)
+    plan = sharded_iteration(tmp_path, log, total=0)
+    run_line(log, "2026-11-02", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"], exit_code=10)
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "plan", f"{RUN_DIR}/qa_1/r.json", "-o", plan])
+    facts_line(log, {"plan": plan, "rules": "R1", "files": 4})
+    fixlog = tmp_path / "fixlog.dry-run.jsonl"
+    fixlog.write_text(json.dumps({"etb_run_id": "d1", "file": "/f0.nc", "status": "done", "dry_run": True,
+                                  "steps": [{"changed": True}]}) + "\n")
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "apply", plan, "--only-under", WORK, "--dry-run",
+                                 "--fixlog", str(fixlog)], run_id="d1")
+    monkeypatch.setattr(etb, "_rules_digest", lambda: "R1")
+    info, s = steps(log)
+    assert s[4]["state"] == "next" and "now for real" in s[4]["detail"]
+    monkeypatch.setattr(etb, "_rules_digest", lambda: "R2")              # a new image: the dry run is past
+    info, s = steps(log)
+    assert s[4]["state"] == "next" and "written with other rules (R1, this image: R2)" in s[4]["detail"]
+    assert info["command"] == "DRYRUN=1 SIMU=SIM01 SHARDS=auto bash /s/apply-job.sh"
+
+
+def test_etb_run_saves_the_facts_of_a_plan_and_an_apply(tmp_path):
+    plan = tmp_path / "fixplan_1.json"
+    plan.write_text(json.dumps({"rules_digest": "R1", "files": {"/a.nc": [], "/b.nc": []}}))
+    assert etb._facts(["esgf-fix-tool", "plan", "r.json", "-o", "fixplan_1.json"], str(tmp_path), "x") == {
+        "plan": str(plan), "rules": "R1", "files": 2}
+    assert etb._facts(["esgf-fix-tool", "plan", "r.json", "-o", "fixplan_1.json"], str(tmp_path), "x", 2) == {}
+    fixlog = tmp_path / "fixlog.jsonl"
+    fixlog.write_text("".join(json.dumps(r) + "\n" for r in (
+        {"etb_run_id": "a1", "file": "/a.nc", "status": "done", "steps": [{"changed": True}]},
+        {"etb_run_id": "a1", "file": "/b.nc", "status": "failed", "error": {"message": "Unreviewed x"}})))
+    facts = etb._facts(["esgf-fix-tool", "apply", "fixplan_1.json", "--fixlog", "fixlog.jsonl"], str(tmp_path), "a1")
+    assert facts["rules"] == "R1" and facts["files"] == 2
+    assert facts["summary"] == {"change": 1, "nothing": 0, "refused": 1} and "Unreviewed x" in facts["reasons"]
+    assert etb._facts(["esgqa", "-o", "x"], str(tmp_path), "q") == {}
+    classify_facts = etb._facts(["esgf-fix-tool", "classify", "r.json"], str(tmp_path), "c")
+    assert set(classify_facts) == {"rules"}
 
 
 def test_a_job_submitted_and_not_started_is_in_progress(tmp_path, monkeypatch):

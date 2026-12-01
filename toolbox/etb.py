@@ -21,6 +21,7 @@ Workflow milestones go in the same file; share it ($ETB_LOG in the work director
 from __future__ import annotations
 
 import calendar
+import functools
 import json
 import os
 import pwd
@@ -131,6 +132,47 @@ class _Heartbeat:
         self.path.unlink(missing_ok=True)
 
 
+@functools.cache
+def _rules_digest() -> str | None:
+    """sha256 of the rules of this image's esgf-fix-tool (classify prints its start as "rules hash"); None without
+    esgf-fix-tool. A plan carries the digest of the rules that wrote it (rules_digest)."""
+    try:
+        from esgf_fix_tool.cli.catalogues import default_rule_paths
+        from esgf_fix_tool.ruleset import RuleSet
+        return RuleSet.load(*default_rule_paths()).digest
+    except Exception:  # noqa: BLE001  (no esgf-fix-tool, or rules that do not load: no digest, never a failed run)
+        return None
+
+
+def _read_plan(path: Path) -> dict:
+    """{"plan": path, "rules": its rules_digest, "files": its number of files}; {} if it cannot be read."""
+    try:
+        data = json.loads(path.read_text())
+        return {"plan": str(path.resolve()), "rules": data.get("rules_digest") or None, "files": len(data["files"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _facts(argv: list[str], cwd: str, run_id: str, exit_code: int = 0) -> dict:
+    """What a finished run of the QA -> fix loop established, saved in its end record, so etb todo reads it from the
+    log instead of files that may change since: the rules of a classify, the plan written (its rules, its files),
+    what an apply or its dry run did file by file. {} for other commands, or when nothing can be read."""
+    try:
+        kind = run_kind(argv, None)
+        if not kind:
+            return {}
+        if kind[0] in ("classify", "final-classify"):
+            return {"rules": _rules_digest()}
+        if kind[0] in ("plan", "final-plan") and exit_code == 0 and (out := _output(argv)):  # failed: the file is an older one
+            return _read_plan(Path(cwd) / out)
+        if kind[0] == "apply" and len(argv) > 2:
+            counts, reasons = _run_summary([{"run_id": run_id, "argv": argv, "cwd": cwd}])
+            return {**_read_plan(Path(cwd) / argv[2]), "summary": counts, "reasons": reasons}
+    except Exception:  # noqa: BLE001  (best effort: the run itself is recorded anyway)
+        return {}
+    return {}
+
+
 def _start_record(log: Path, argv: list[str], note: str | None = None, **extra) -> dict:
     base = {"run_id": uuid.uuid4().hex[:12], "time": _now()}
     _append(log, {**base, "event": "start", "argv": argv, "cwd": os.getcwd(), "user": _user(),
@@ -216,8 +258,19 @@ def run_command(
     exit_code = returncode if returncode >= 0 else 128 - returncode  # killed by signal N -> 128 + N
     # "nonzero", not "failed": some tools exit non-zero by design (esgf-fix-tool classify: 10, 20, ...).
     status = "ok" if returncode == 0 else "killed" if returncode < 0 else "nonzero"
-    _end_record(log, base, status, exit_code, start)
+    facts = _facts(command, os.getcwd(), base["run_id"], exit_code)
+    _end_record(log, base, status, exit_code, start, **({"facts": facts} if facts else {}))
     raise typer.Exit(exit_code)
+
+
+@app.command("rules-digest")
+def rules_digest_command():
+    """The sha256 of this image's esgf-fix-tool rules (a plan's rules_digest when these rules wrote it)."""
+    digest = _rules_digest()
+    if not digest:
+        typer.echo("etb: no esgf-fix-tool rules in this environment", err=True)
+        raise typer.Exit(1)
+    typer.echo(digest)
 
 
 def read_runs(log: Path) -> list[dict]:
@@ -928,13 +981,18 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         return f"tb esgf-fix-tool classify {report(k)}" + (f" --previous {report(k - 1)}" if k > 1 else "")
 
     def look(k):
-        """The command to read a blocking classify. tb0 (not recorded) with the same image; with a newer image
-        (a new esgf-fix-tool, new rules), the recorded classify: etb todo then goes on with what it says."""
-        now = (_image() or {}).get("build_id")
-        then = ((latest_classify or {}).get("image") or {}).get("build_id")
-        if now and now != then:
-            return f"{classify(k)} --show 30"
-        return f"tb0 esgf-fix-tool classify {report(k)} --show 30"
+        """The command to read a blocking classify: recorded (tb), so that with new rules (a new image) etb todo goes
+        on with what they say. With the same rules, the plan already written stays (no loop): see the classify below."""
+        return f"{classify(k)} --show 30"
+
+    rules_now = _rules_digest()  # this image's rules: a plan written with others is written again
+
+    def plan_facts(run):
+        """{"plan", "rules", "files"} of a plan run: from its end record (etb >= this version), else the file."""
+        facts = run.get("facts") or {}
+        if "files" in facts:
+            return facts
+        return _read_plan(Path(run.get("cwd") or ".") / (_output(run["argv"]) or f"{rd}/fixplan_{n}.json"))
 
     apply_job = _job("APPLY", simu)  # writes the plan if needed, then applies it (DRYRUN=1: dry run)
     # the same over several jobs: run on the login node, it writes the plan if needed and submits the shards
@@ -1045,7 +1103,24 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
             put(4, "failed", f"apply, fix iteration {n}: exit {last.get('exit_code')}, some files failed{suffix}",
                 last, f"grep '\"status\": \"failed\"' {rd}/fixlog*.jsonl | tail -3")
 
-    n, plan, planned, applies, latest_classify = 0, None, "", [], None
+    def plan_written(run, start):
+        """Step 4 once a plan is written (or kept by a classify with the same rules); False if it is stale."""
+        nonlocal plan, planned
+        facts = plan_facts(run)
+        if rules_now and facts.get("rules") and facts["rules"] != rules_now:
+            # written with other rules (an older image): its dry runs do not count, plan again with these rules
+            plan, planned = None, "~"  # "~" sorts after every date: no dry run of it counts
+            put(4, "next", f"fix iteration {n}: the plan was written with other rules ({facts['rules'][:12]}, this "
+                           f"image: {rules_now[:12]}): plan again, then the dry run", run, apply(None, dry=True))
+            return False
+        plan, planned = _output(run["argv"]) or f"{rd}/fixplan_{n}.json", start
+        if facts.get("files", _plan_size(str(Path(run.get("cwd") or ".") / plan))) == 0:
+            nothing_to_fix(n, run)
+        else:
+            put(4, "next", f"fix iteration {n}: fixplan written, dry run first", run, apply(plan, dry=True))
+        return True
+
+    n, plan, planned, applies, plan_run = 0, None, "", [], None
     for kind, run, start in found:
         if start < since(3) or kind not in ("qa", "classify", "plan", "apply"):
             continue
@@ -1054,7 +1129,7 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         if kind in ("qa", "classify") and applies:
             settle(applies, n)
             applies = []
-            plan = None
+            plan = plan_run = None
         if kind == "qa":
             n = int(number.group(1)) if number else n + 1
             from_run(3, run, f"QA iteration {n}", ok=("next", f"iteration {n}: QA done, now classify", classify(n)))
@@ -1063,11 +1138,15 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
             if state == "ok" and steps[4]["state"] == "next":
                 put(4, "todo", "")
         elif kind == "classify":
-            latest_classify = run
             n = int(number.group(1)) if number else n
             code = run.get("exit_code")
-            if state not in ("running", "dead"):  # a new classify (new rules): an older plan and its dry runs are past
-                plan, planned = None, start
+            # classify again on the same QA: with the same rules as the plan written (the facts say), that plan and
+            # its dry runs still hold, a look changes nothing; with other rules (or unknown), they are past
+            rules = (run.get("facts") or {}).get("rules")
+            keep = bool(plan and plan_run and rules and code != 0 and state not in ("running", "dead")
+                        and rules == plan_facts(plan_run).get("rules"))
+            if state not in ("running", "dead") and not keep:
+                plan, planned, plan_run = None, start, None
             if state in ("running", "dead"):
                 from_run(3, run, f"classify qa_{n}")
             elif code == 0:
@@ -1091,17 +1170,16 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
                                       if shards_job or apply_job else "plan the fixes"), run,
                         apply(None, dry=True) if shards_job or apply_job
                         else f"tb esgf-fix-tool plan {report(n)} -o {rd}/fixplan_{n}.json")
+            if keep and code in (10, 20, 21, 40):
+                plan_written(plan_run, planned)  # the same plan goes on (its dry runs count, below)
         elif kind == "plan" and state == "ok" and steps[4]["state"] == "next":
-            plan, planned = _output(run["argv"]) or f"{rd}/fixplan_{n}.json", start
-            if _plan_size(str(Path(run.get("cwd") or ".") / plan)) == 0:
-                nothing_to_fix(n, run)
-            else:
-                put(4, "next", f"fix iteration {n}: fixplan written, dry run first", run, apply(plan, dry=True))
+            plan_run = run
+            plan_written(run, start)
         elif kind == "apply":
             applies.append(run)
     settle(applies, n)
     if applies:
-        plan = None
+        plan = plan_run = None
     # the dry run of the current plan: one whole run, or K shards (DRYRUN=1 SHARDS=... bash apply-job.sh)
     dries, total = [], 0
     for k, r, start in previews:
@@ -1290,9 +1368,8 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         put(7, "done", f"final gate passed (classify --final exit 0){_classify_summary(run)}", run)
     elif kind == "final-classify":
         code = run.get("exit_code")
-        newer = (_image() or {}).get("build_id") not in (None, (run.get("image") or {}).get("build_id"))
         put(7, "failed", f"classify --final exit {code}, {DECISIONS.get(code, 'error')}{_classify_summary(run)}", run,
-            f"{'tb' if newer else 'tb0'} esgf-fix-tool classify {final} --final --show 30")
+            f"tb esgf-fix-tool classify {final} --final --show 30")
     elif kind == "final-fix" and run_state(run, log) in ("running", "dead"):
         from_run(7, run, "apply on the DRS files")
     elif kind == "final-fix" and run_state(run, log) == "ok" or kind == "final-fix" and run.get("exit_code") == 1:
