@@ -294,29 +294,44 @@ def read_milestones(log: Path) -> dict[str, list[dict]]:
     return found
 
 
-# Jobs submitted on TGCC and not started yet: etb_msub (tgcc/etb-env.sh) writes one line per job in
-# RUN/submitted.jsonl ({"time", "job_id", "name", "simu"}); nothing reaches the run log before the job starts.
+# Jobs submitted on TGCC: etb_msub (tgcc/etb-env.sh) writes one line per job in
+# <dir of the shared log>/_runs/SIMU/submitted.jsonl ({"time", "job_id", "name", "simu"}), WORK known or not (the
+# copy job comes before the copied milestone); nothing reaches the run log before the job starts. In the job,
+# etb-env.sh adds {"event": "started", "job_id", ...} and, at its end, {"event": "ended", "exit_code", ...}: a job
+# that stops before recording anything (no SRC, ...) or still in its first part (dsync before its check) is seen.
 SUBMITTED = "submitted.jsonl"
 JOB_STEP = (("dsync", 1), ("qafinal", 7), ("qa", 3), ("apply", 4), ("repack", 5), ("mapfile", 8))  # -r name
 QUEUED_DAYS = 2  # an older submission with no run since: cancelled or lost, forgotten
 
 
 def _queued(rd: str, starts: list[str], now: datetime) -> dict[int, list[dict]]:
-    """step -> the jobs submitted for it after the simulation's latest recorded run, not started yet."""
+    """step -> the jobs submitted for it after the simulation's latest recorded run, each with its "started" and
+    "ended" records if the job wrote them."""
     try:
         lines = (Path(rd) / SUBMITTED).read_text().splitlines()
     except OSError:
         return {}
-    latest, out = max(starts, default=""), {}
+    records = []
     for line in lines:
         try:
-            job = json.loads(line)
+            records.append(json.loads(line))
+        except ValueError:
+            continue
+    events = {}  # job_id -> {"started": record, "ended": record}
+    for record in records:
+        if isinstance(record, dict) and record.get("event") in ("started", "ended"):
+            events.setdefault(str(record.get("job_id")), {})[record["event"]] = record
+    latest, out = max(starts, default=""), {}
+    for job in records:
+        if not isinstance(job, dict) or "event" in job:
+            continue
+        try:
             age = now - datetime.fromisoformat(job["time"])
         except (ValueError, KeyError, TypeError):
             continue
         step = next((s for prefix, s in JOB_STEP if str(job.get("name", "")).startswith(prefix)), None)
         if step and job["time"] > latest and age.days < QUEUED_DAYS:
-            out.setdefault(step, []).append(job)
+            out.setdefault(step, []).append({**job, **events.get(str(job.get("job_id")), {})})
     return out
 
 
@@ -892,6 +907,13 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         put(1, "done", f"copied, {reached['copied'].get('files', '?')} files", reached["copied"])
     elif (run := last("copy", step=1)[1]):
         from_run(1, run, "etb copy", fail="etb copy: files differ in WORK, see its output")
+    elif os.environ.get("ETB_SIMU") == simu and not os.environ.get("ETB_SRC", "?"):
+        # etb-env.sh of this simulation found no single source folder (tb0 passes the shell's SIMU and SRC): the
+        # copy (job or not) would copy nothing; the job stopped with "SRC not set" in its .err
+        put(1, "todo", f"SRC not set: etb-env.sh found no single source folder for {simu} (0 or several matches,"
+                       f" its warning lists them); set the right one, then the copy:"
+                       f" SRC=/ccc/.../{simu} . $ETB_ENV {simu}",
+            command=f'ls -d "${{GENCMIP7:-/ccc/work/cont003/gencmip7}}"/*/IGCM_OUT/*/PROD/*/{simu}')
     else:
         check = "tb etb copy $SRC $WORK --only $COPY_ONLY"
         job = _job("COPY", simu)
@@ -1327,14 +1349,32 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
             steps[i].update(state="skipped", command="",
                             detail=f"{steps[i]['detail'] or 'not seen in the log'} (milestone {top} recorded)")
 
-    # a job submitted for a step and not started yet: in progress too, its command is not given again
-    for i, jobs in _queued(rd, [start for _, _, start in found + previews], datetime.now(UTC)).items():
-        if steps[i]["state"] not in ("running", "dead"):
-            some = len(jobs) > 1
-            put(i, "running", f"{len(jobs)} job{'s' if some else ''} submitted {jobs[0]['time'][:16].replace('T', ' ')}"
-                              f", waiting in the queue: {' '.join(j.get('job_id', '?') for j in jobs)} (ccc_mpp -u"
-                              f" $USER); cancelled (ccc_mdel)? then remove {'them' if some else 'it'} from"
-                              f" {rd}/{SUBMITTED}", jobs[0])
+    # a job submitted for a step with nothing recorded since: waiting in the queue or started, in progress too (its
+    # command is not given again); ended with an error before recording anything: failed, see its log
+    queued_dir = log.parent / "_runs" / simu   # where etb_msub writes, before the copy too (rd: '$RUN' then)
+    for i, jobs in _queued(str(queued_dir), [start for _, _, start in found + previews], datetime.now(UTC)).items():
+        if steps[i]["state"] in ("running", "dead"):
+            continue
+        waiting = [j for j in jobs if "started" not in j and "ended" not in j]
+        started = [j for j in jobs if "started" in j and "ended" not in j]
+        failed = [j for j in jobs if "ended" in j and str(j["ended"].get("exit_code")) != "0"]
+        ids = lambda js: " ".join(j.get("job_id", "?") for j in js)  # noqa: E731
+        s = lambda js: "s" if len(js) > 1 else ""  # noqa: E731
+        if started:
+            put(i, "running", f"job{s(started)} {ids(started)} started"
+                              f" {started[0]['started'].get('time', '')[:16].replace('T', ' ')}, nothing recorded yet"
+                              f" (e.g. dsync before its check){f', {len(waiting)} more waiting' if waiting else ''}"
+                              f" (ccc_mpp -u $USER; its log in $ETB_LOGS/{simu}/)", started[0])
+        elif waiting:
+            put(i, "running", f"{len(waiting)} job{s(waiting)} submitted"
+                              f" {waiting[0]['time'][:16].replace('T', ' ')}, waiting in the queue: {ids(waiting)}"
+                              f" (ccc_mpp -u $USER); cancelled (ccc_mdel)? then remove {'them' if s(waiting) else 'it'}"
+                              f" from {queued_dir}/{SUBMITTED}", waiting[0])
+        elif failed and steps[i]["state"] not in ("done", "skipped"):
+            put(i, "failed", f"job{s(failed)} {ids(failed)} ended with exit code"
+                             f" {' '.join(str(j['ended'].get('exit_code')) for j in failed)} before recording anything:"
+                             f" the cause is in its .err ($ETB_LOGS/{simu}/), then submit it again", failed[0]["ended"],
+                command=steps[i]["command"])
     # something running or dead is what matters now; otherwise the first step not done
     active = [i for i in STEPS_RANGE if steps[i]["state"] in ("running", "dead")]
     current = active[-1] if active else next(
