@@ -568,10 +568,11 @@ def _reset_step(record: dict) -> int:
     return int(record.get("from_step") or 3) if record["milestone"] == "restarted" else 3
 
 
-def missing_evidence(records: list[dict], runs: list[dict], window: str = "") -> list[str]:
+def missing_evidence(records: list[dict], runs: list[dict], window=lambda milestone: "") -> list[str]:
     """Milestones with no matching successful command in the log, e.g. 'linked' but no esgdrs --link run.
-    A command counts when it ran between the previous milestone and this one; apply and esgdrs must also
-    name the simulation's WORK directory (known from etb copy). esgmapfile works on the DRS, so for
+    A command counts when it ran between the previous milestone and this one, and after the latest reset reaching
+    the milestone's step (window(milestone): restart --from 7 does not reset 'fixed' nor 'linked'); apply and esgdrs
+    must also name the simulation's WORK directory (known from etb copy). esgmapfile works on the DRS, so for
     'published' only the time window applies."""
     order = list(MILESTONES)
     by_name = {}
@@ -584,7 +585,7 @@ def missing_evidence(records: list[dict], runs: list[dict], window: str = "") ->
             continue
         reached = by_name[milestone]["time"]
         earlier = [by_name[m]["time"] for m in order[:order.index(milestone)] if m in by_name]
-        since = max([*earlier, window])
+        since = max([*earlier, window(milestone)])
         found = any(
             Path(run["argv"][0]).name == EVIDENCE_TOOL[milestone] and matches(run["argv"])
             and run.get("exit_code") == 0 and since <= run.get("start", "") <= reached
@@ -633,6 +634,11 @@ def run_kind(argv: list[str], work: str | None) -> tuple[str, bool] | None:
         return "copy", "--dry-run" in argv
     if name == "esgf-fix-tool" and sub == "classify":
         return ("final-classify" if "--final" in argv else "classify"), False
+    if name == "esgf-fix-tool" and sub == "plan" and "--final" in argv:
+        return "final-plan", False  # from the final report: fixes in the DRS, not the QA loop
+    if name == "esgf-fix-tool" and sub == "apply" and work and "--only-under" in argv[:-1] \
+            and not _under(argv[argv.index("--only-under") + 1], work):
+        return "final-fix", "--dry-run" in argv  # files of the DRS (apply --break-hardlinks), not WORK
     if name == "esgf-fix-tool" and sub in ("deduplicate", "plan", "apply"):
         return sub, "--dry-run" in argv
     if name == "esgqa":  # on WORK: the QA loop; elsewhere (the DRS): the final gate
@@ -1269,8 +1275,10 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         put(6, "todo", "preview the DRS tree first", command=f"tb esgdrs make tree -p $PROJECT --root $DRS_ROOT {w}")
     final = f"{rd}/qa_final/qa_result_*[0-9a-f].json"
     # 7 final QA: the gate on the DRS, done when classify --final exits 0
-    kind, run = last("final-qa", "final-classify", step=7)
+    kind, run = last("final-qa", "final-classify", "final-fix", step=7)
     final_job = _job("FINAL_QA", simu)  # esgqa on the DRS then classify --final, as a job
+    final_qa = final_job or (f"tb esgqa {QA_TESTS} -b /files/ -o {rd}/qa_final $DRS_SIMU && "
+                             f"tb esgf-fix-tool classify {final} --final")
     if kind == "final-qa":
         from_run(7, run, "final QA", ok=("next", "final QA done: the final gate",
                                          f"tb esgf-fix-tool classify {final} --final"))
@@ -1285,6 +1293,18 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         newer = (_image() or {}).get("build_id") not in (None, (run.get("image") or {}).get("build_id"))
         put(7, "failed", f"classify --final exit {code}, {DECISIONS.get(code, 'error')}{_classify_summary(run)}", run,
             f"{'tb' if newer else 'tb0'} esgf-fix-tool classify {final} --final --show 30")
+    elif kind == "final-fix" and run_state(run, log) in ("running", "dead"):
+        from_run(7, run, "apply on the DRS files")
+    elif kind == "final-fix" and run_state(run, log) == "ok" or kind == "final-fix" and run.get("exit_code") == 1:
+        # fixed in the DRS after the final gate (apply --break-hardlinks): the final QA again, the old one set aside
+        counts, reasons = _run_summary([run])
+        tally = (f"changed {counts['change']} · nothing to change {counts['nothing']} · failed {counts['refused']}"
+                 + (f" ({reasons})" if reasons else "")) if sum(counts.values()) else f"exit {run.get('exit_code')}"
+        put(7, "next", f"fixed on the DRS files — {tally}: link WORK to them again (ln -f), then the final QA again",
+            run, f"mv {rd}/qa_final {rd}/qa_final.before-{today:%Y%m%d} && {final_qa}")
+    elif kind == "final-fix":
+        put(7, "failed", f"apply on the DRS files: exit {run.get('exit_code')}", run,
+            f"grep '\"status\": \"failed\"' {rd}/fixlog*.jsonl | tail -3")
     else:
         put(7, "todo", "final QA on the DRS", command=alt(final_job, f"tb esgqa {QA_TESTS} -b /files/ -o {rd}/qa_final $DRS_SIMU"
                                                           + (f" && tb esgf-fix-tool classify {rd}/qa_final/qa_result_*[0-9a-f].json --final"
@@ -1380,7 +1400,8 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
             "src_removable_from": removable.isoformat() if removable else None,
             "reopened": window[:10] or None, "reset": _reset_text(reset),
             "work": reached.get("copied", {}).get("work"), "steps": list(steps.values()),
-            "warnings": missing_evidence([r for r in reached.values()], runs, window) + _layout_warnings(work)}
+            "warnings": missing_evidence([r for r in reached.values()], runs,
+                                         lambda m: since(MILESTONE_STEP.get(m, 3))) + _layout_warnings(work)}
 
 
 STEPS_RANGE = range(1, len(STEPS) + 1)
