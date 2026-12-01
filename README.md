@@ -168,6 +168,13 @@ the simulation name:
 
 A site's environment script sets them, e.g. `ETB_JOB_QA='SIMU={simu} ccc_msub -r qa-{simu} /path/qa-job.sh'`.
 
+A job waiting in the queue is not in the run log yet (its run starts with the job). So that `etb todo` does not
+give its command again, the submission may write one line in `RUN/submitted.jsonl` (`{"time": "<UTC ISO>",
+"job_id": …, "name": "<-r name>", "simu": …}`); on TGCC, `etb_msub` (etb-env.sh) does it for the commands above.
+The step then shows as in progress, "waiting in the queue", until a run of the simulation starts (forgotten after
+two days: a cancelled job). The step is found from the job name: `dsync`, `qa`, `apply`, `repack`, `qafinal`,
+`mapfile`.
+
 When there is more than one way to go on, `etb todo` puts each command under its title, the usual one last (the
 line to copy when all is normal):
 

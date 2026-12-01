@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -1402,3 +1403,33 @@ def test_a_blocked_fix_step_asks_for_a_recorded_classify_with_a_newer_image(tmp_
     monkeypatch.setattr(etb, "_image", lambda: {"build_id": "new"})
     info, s = steps(log)
     assert s[4]["state"] == "failed" and info["command"] == f"tb {look} --show 30"   # recorded: todo goes on
+
+
+def test_a_job_submitted_and_not_started_is_in_progress(tmp_path, monkeypatch):
+    """amip: the apply job was waiting in the queue, etb todo still gave its command: run it twice?"""
+    log = tmp_path / "runs.jsonl"
+    for name, value in JOBS.items():
+        monkeypatch.setenv(name, value)
+    plan = sharded_iteration(tmp_path, log, total=0)
+    run_line(log, "2026-11-02", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"], exit_code=10)
+    Path(plan).write_text(json.dumps({"files": {"/f0.nc": []}}))
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "plan", f"{RUN_DIR}/qa_1/r.json", "-o", plan])
+    assert steps(log)[0]["command"] == "DRYRUN=1 SIMU=SIM01 SHARDS=auto bash /s/apply-job.sh"
+    now = datetime.now(UTC).replace(microsecond=0)
+    run_dir = tmp_path / "_runs" / "SIM01"
+    run_dir.mkdir(parents=True)
+    monkeypatch.setattr(etb, "_run_dir", lambda work, simu: run_dir)
+    submitted = run_dir / etb.SUBMITTED
+    submitted.write_text(json.dumps({"time": now.isoformat(), "job_id": "6378634", "name": "apply1-SIM01",
+                                     "simu": "SIM01"}) + "\n")
+    info, s = steps(log)
+    assert s[4]["state"] == "running" and "waiting in the queue: 6378634" in s[4]["detail"]
+    assert info["command"] == "" and info["next"].startswith("IN PROGRESS")
+    # the job started: its run is in the log, the submission is past
+    run_line(log, "2999-01-01", ["esgf-fix-tool", "apply", plan, "--only-under", WORK, "--dry-run",
+                                 "--fixlog", str(tmp_path / "fixlog.dry-run.jsonl")], run_id="d1")
+    assert "queue" not in steps(log)[1][4]["detail"]
+    # forgotten after QUEUED_DAYS (cancelled, never started)
+    old = (now - timedelta(days=etb.QUEUED_DAYS)).isoformat()
+    submitted.write_text(json.dumps({"time": old, "job_id": "1", "name": "repack1-SIM01"}) + "\n")
+    assert "queue" not in steps(log)[1][5]["detail"]
