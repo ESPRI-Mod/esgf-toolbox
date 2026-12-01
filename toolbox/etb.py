@@ -1024,6 +1024,8 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         elif kind == "classify":
             n = int(number.group(1)) if number else n
             code = run.get("exit_code")
+            if state not in ("running", "dead"):  # a new classify (new rules): an older plan and its dry runs are past
+                plan, planned = None, start
             if state in ("running", "dead"):
                 from_run(3, run, f"classify qa_{n}")
             elif code == 0:
