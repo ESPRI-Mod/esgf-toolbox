@@ -294,6 +294,32 @@ def read_milestones(log: Path) -> dict[str, list[dict]]:
     return found
 
 
+# Jobs submitted on TGCC and not started yet: etb_msub (tgcc/etb-env.sh) writes one line per job in
+# RUN/submitted.jsonl ({"time", "job_id", "name", "simu"}); nothing reaches the run log before the job starts.
+SUBMITTED = "submitted.jsonl"
+JOB_STEP = (("dsync", 1), ("qafinal", 7), ("qa", 3), ("apply", 4), ("repack", 5), ("mapfile", 8))  # -r name
+QUEUED_DAYS = 2  # an older submission with no run since: cancelled or lost, forgotten
+
+
+def _queued(rd: str, starts: list[str], now: datetime) -> dict[int, list[dict]]:
+    """step -> the jobs submitted for it after the simulation's latest recorded run, not started yet."""
+    try:
+        lines = (Path(rd) / SUBMITTED).read_text().splitlines()
+    except OSError:
+        return {}
+    latest, out = max(starts, default=""), {}
+    for line in lines:
+        try:
+            job = json.loads(line)
+            age = now - datetime.fromisoformat(job["time"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        step = next((s for prefix, s in JOB_STEP if str(job.get("name", "")).startswith(prefix)), None)
+        if step and job["time"] > latest and age.days < QUEUED_DAYS:
+            out.setdefault(step, []).append(job)
+    return out
+
+
 def _today() -> date:
     return datetime.now(UTC).date()
 
@@ -1301,6 +1327,14 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
             steps[i].update(state="skipped", command="",
                             detail=f"{steps[i]['detail'] or 'not seen in the log'} (milestone {top} recorded)")
 
+    # a job submitted for a step and not started yet: in progress too, its command is not given again
+    for i, jobs in _queued(rd, [start for _, _, start in found + previews], datetime.now(UTC)).items():
+        if steps[i]["state"] not in ("running", "dead"):
+            some = len(jobs) > 1
+            put(i, "running", f"{len(jobs)} job{'s' if some else ''} submitted {jobs[0]['time'][:16].replace('T', ' ')}"
+                              f", waiting in the queue: {' '.join(j.get('job_id', '?') for j in jobs)} (ccc_mpp -u"
+                              f" $USER); cancelled (ccc_mdel)? then remove {'them' if some else 'it'} from"
+                              f" {rd}/{SUBMITTED}", jobs[0])
     # something running or dead is what matters now; otherwise the first step not done
     active = [i for i in STEPS_RANGE if steps[i]["state"] in ("running", "dead")]
     current = active[-1] if active else next(
