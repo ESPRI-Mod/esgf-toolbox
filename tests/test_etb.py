@@ -1494,3 +1494,34 @@ def test_a_job_submitted_and_not_started_is_in_progress(tmp_path, monkeypatch):
     old = (now - timedelta(days=etb.QUEUED_DAYS)).isoformat()
     submitted.write_text(json.dumps({"time": old, "job_id": "1", "name": "repack1-SIM01"}) + "\n")
     assert "queue" not in steps(log)[1][5]["detail"]
+
+
+def test_a_fix_on_the_drs_files_after_the_final_gate(tmp_path, monkeypatch):
+    """FT-1pctCO2-CO2conc-01: linked, classify --final exit 20 (6 sector labels), fixed on the DRS files with
+    apply --break-hardlinks: the final QA again (the old one set aside); not a QA-loop fix, no false warning."""
+    log, drs = tmp_path / "runs.jsonl", "/data/drs/MIP-DRS7/CMIP7/CMIP/IPSL/M/1pctCO2/r1i1p1f1"
+    monkeypatch.setenv("ETB_JOB_FINAL_QA", "SIMU={simu} FINAL=1 ccc_msub /s/qa-job.sh")
+    copied(log)
+    run_line(log, "2026-11-02", ["esgqa", "-o", f"{RUN_DIR}/qa_1", WORK])
+    run_line(log, "2026-11-02", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"])
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "apply", "p.json", "--only-under", WORK])
+    milestone_line(log, "SIM01", "fixed", "2026-11-03")
+    run_line(log, "2026-11-04", ["esgdrs", "make", "upgrade", "--root", "/data/drs", "--link", WORK])
+    milestone_line(log, "SIM01", "linked", "2026-11-04")
+    run_line(log, "2026-11-05", ["esgqa", "-b", "/files/", "-o", f"{RUN_DIR}/qa_final", drs])
+    run_line(log, "2026-11-05", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_final/r.json", "--final"], exit_code=20)
+    plan = f"{RUN_DIR}/fixplan_final.json"
+    run_line(log, "2026-11-06", ["esgf-fix-tool", "plan", f"{RUN_DIR}/qa_final/r.json", "--final", "--only-rule",
+                                 "C105", "--break-hardlinks", "-o", plan])
+    run_line(log, "2026-11-06", ["esgf-fix-tool", "apply", plan, "--only-under", drs, "--break-hardlinks",
+                                 "--fixlog", f"{RUN_DIR}/fixlog_final.jsonl"])
+    info, s = steps(log)
+    assert s[4]["state"] == "done" and s[4]["date"] == "2026-11-03"     # the loop's apply, not the DRS fix
+    assert s[7]["state"] == "next" and s[7]["detail"].startswith("fixed on the DRS files")
+    assert info["command"] == (f"mv {RUN_DIR}/qa_final {RUN_DIR}/qa_final.before-{etb._today():%Y%m%d} && "
+                               "SIMU=SIM01 FINAL=1 ccc_msub /s/qa-job.sh")
+    assert info["warnings"] == []
+    # restart --from 7 (what was done by hand): 'fixed' and 'linked' keep their evidence, from before the restart
+    milestone_line(log, "SIM01", "restarted", "2026-11-07", from_step=7)
+    info, s = steps(log)
+    assert s[7]["state"] == "next" and info["warnings"] == []
