@@ -922,7 +922,7 @@ def test_restart_from_the_copy_removes_work_and_run_and_starts_again(tmp_path):
     assert not work.exists() and not run_dir.exists() and src.exists()
     info, s = steps(log)
     assert [s[i]["state"] for i in (1, 2)] == ["next", "todo"] and info["reset"].startswith("restarted from step 1")
-    milestone_line(log, "SIM01", "copied", "2026-12-01", src=str(src), work=str(work), files=1)
+    milestone_line(log, "SIM01", "copied", "2999-01-01", src=str(src), work=str(work), files=1)   # after the restart, recorded now
     assert steps(log)[1][1]["state"] == "done"
 
 
@@ -1362,3 +1362,22 @@ def test_a_non_zero_exit_without_failed_file_is_said_so(tmp_path):
     assert s[4]["detail"] == ("apply, fix iteration 1 — 4 files: changed 4 · nothing to change 0 · failed 0 — but 1 run "
                               "ended with exit 1, no failed file in the fixlogs: see the job logs")
 
+
+
+def test_a_new_classify_after_a_rule_release_restarts_the_fixes(tmp_path, monkeypatch):
+    """amip iteration 5: empty plan (exit 20); esgf-fix-tool 0.22.0 knows the rest: classify again (exit 10)."""
+    log = tmp_path / "runs.jsonl"
+    for name, value in JOBS.items():
+        monkeypatch.setenv(name, value)
+    plan = sharded_iteration(tmp_path, log, total=0)
+    run_line(log, "2026-11-02", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"], exit_code=20)
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "plan", f"{RUN_DIR}/qa_1/r.json", "-o", plan])
+    fixlog = tmp_path / "fixlog.dry-run.jsonl"
+    fixlog.write_text("")
+    run_line(log, "2026-11-03", ["esgf-fix-tool", "apply", plan, "--only-under", WORK, "--dry-run",
+                                 "--fixlog", str(fixlog)], run_id="d1")
+    assert steps(log)[1][4]["state"] == "failed"
+    run_line(log, "2026-11-05", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_1/r.json"], exit_code=10)
+    info, s = steps(log)
+    assert s[3]["state"] == "done" and s[4]["state"] == "next"
+    assert info["command"] == "DRYRUN=1 SIMU=SIM01 SHARDS=auto bash /s/apply-job.sh"
