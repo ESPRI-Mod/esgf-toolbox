@@ -153,6 +153,19 @@ Once the dry run is done, the fix step says what it found per file of the plan, 
 When nothing would change (every known fix refused on its files), it does not suggest the real apply: the step is ✗,
 "a decision or a rule is needed", with `classify --show 30` to see what is left.
 
+The look at a blocked QA (`tb esgf-fix-tool classify … --show 30`) is recorded like any classify: with a new image
+(new rules), what it says is what `etb todo` goes on with. `etb run` saves in the end record of a classify, a plan
+and an apply what they established (`"facts"`): the digest of the rules (`etb rules-digest` prints the image's),
+the plan written (its rules, its number of files), what an apply or its dry run did file by file. With these:
+
+- a classify with the same rules as the plan already written keeps that plan and its dry runs: looking again at a
+  blocked QA changes nothing, no loop;
+- a plan written with other rules than the image's (an older esgf-fix-tool) does not count, nor its dry runs: the
+  fix step asks for a new plan and dry run; `apply-job.sh` with `SHARDS` writes the plan again in that case (and when
+  it is empty), unless `RESUME=1`.
+
+Older runs, without facts, are read as before (the plan file itself).
+
 Heavy steps can be suggested as jobs instead, so they don't run on a login node: when `$ETB_JOB_QA`,
 `$ETB_JOB_APPLY` or `$ETB_JOB_COPY` is set (inside the image), `etb todo` suggests it, with `{simu}` replaced by
 the simulation name:
@@ -222,7 +235,7 @@ CM6-ESMCO2-FT-esm-pi.01   (last milestone copied 2026-11-02)
   · 9 publication
   · 10 rm SRC
   -> step 3 QA: iteration 2: classify exit 20, new_rule: rule or review needed, PR on esgf-fix-tool
-     tb0 esgf-fix-tool classify /ccc/work/.../_runs/CM6-ESMCO2-FT-esm-pi.01/qa_2/qa_result_*[0-9a-f].json --show 30
+     tb esgf-fix-tool classify /ccc/work/.../_runs/CM6-ESMCO2-FT-esm-pi.01/qa_2/qa_result_*[0-9a-f].json --previous /ccc/work/.../_runs/CM6-ESMCO2-FT-esm-pi.01/qa_1/qa_result_*[0-9a-f].json --show 30
 ```
 
 `✓` done, `▶` next, `⧗` running, `†` dead, `✗` failed or blocked, `–` skipped (a later milestone was recorded
