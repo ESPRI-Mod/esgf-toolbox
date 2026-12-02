@@ -186,7 +186,14 @@ give its command again, the submission may write one line in `RUN/submitted.json
 "job_id": …, "name": "<-r name>", "simu": …}`); on TGCC, `etb_msub` (etb-env.sh) does it for the commands above.
 The step then shows as in progress, "waiting in the queue", until a run of the simulation starts (forgotten after
 two days: a cancelled job). The step is found from the job name: `dsync`, `qa`, `apply`, `repack`, `qafinal`,
-`mapfile`.
+`mapfile`. In the job, etb-env.sh adds `{"event": "started", "job_id": …}` and, at its end,
+`{"event": "ended", "exit_code": …}`: a job started with nothing recorded yet (the copy job's dsync, before its check)
+shows as in progress, and one that ended with an error before recording anything (e.g. `SRC not set`) as failed,
+its log to read and its command given again. The file is `<dir of the shared log>/_runs/SIMU/submitted.jsonl`, known
+before the copy too.
+
+Step 1 needs `SRC`: when `tb0` passes the shell's `SIMU` and an empty `SRC` (`ETB_SIMU`, `ETB_SRC`: etb-env.sh found
+0 or several source folders), `etb todo` lists the candidates instead of giving the copy.
 
 When there is more than one way to go on, `etb todo` puts each command under its title, the usual one last (the
 line to copy when all is normal):

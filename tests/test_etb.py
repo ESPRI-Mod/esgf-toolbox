@@ -1479,8 +1479,7 @@ def test_a_job_submitted_and_not_started_is_in_progress(tmp_path, monkeypatch):
     now = datetime.now(UTC).replace(microsecond=0)
     run_dir = tmp_path / "_runs" / "SIM01"
     run_dir.mkdir(parents=True)
-    monkeypatch.setattr(etb, "_run_dir", lambda work, simu: run_dir)
-    submitted = run_dir / etb.SUBMITTED
+    submitted = run_dir / etb.SUBMITTED   # next to the shared log, where etb_msub writes
     submitted.write_text(json.dumps({"time": now.isoformat(), "job_id": "6378634", "name": "apply1-SIM01",
                                      "simu": "SIM01"}) + "\n")
     info, s = steps(log)
@@ -1494,6 +1493,57 @@ def test_a_job_submitted_and_not_started_is_in_progress(tmp_path, monkeypatch):
     old = (now - timedelta(days=etb.QUEUED_DAYS)).isoformat()
     submitted.write_text(json.dumps({"time": old, "job_id": "1", "name": "repack1-SIM01"}) + "\n")
     assert "queue" not in steps(log)[1][5]["detail"]
+
+
+def test_the_copy_job_submitted_and_not_started_is_in_progress(tmp_path):
+    """1pctCO2-bgc: the copy job was waiting in the queue, etb todo still gave it: no copied milestone, no WORK yet."""
+    log = tmp_path / "runs.jsonl"
+    log.write_text("")
+    run_dir = tmp_path / "_runs" / "SIM01"
+    run_dir.mkdir(parents=True)
+    now = datetime.now(UTC).replace(microsecond=0)
+    (run_dir / etb.SUBMITTED).write_text(json.dumps({"time": now.isoformat(), "job_id": "6379488",
+                                                     "name": "dsync-SIM01", "simu": "SIM01"}) + "\n")
+    info, s = steps(log)
+    assert s[1]["state"] == "running" and "waiting in the queue: 6379488" in s[1]["detail"]
+    assert info["command"] == "" and info["next"].startswith("IN PROGRESS")
+
+
+def test_the_copy_job_started_failed_or_ended(tmp_path):
+    """1pctCO2-bgc: the copy job stopped at once (no SRC), nothing in the run log: etb todo gave it again, silent."""
+    log = tmp_path / "runs.jsonl"
+    log.write_text("")
+    run_dir = tmp_path / "_runs" / "SIM01"
+    run_dir.mkdir(parents=True)
+    now = datetime.now(UTC).replace(microsecond=0).isoformat()
+    submitted = run_dir / etb.SUBMITTED
+    line = lambda **r: json.dumps({"time": now, "job_id": "6379488", "simu": "SIM01", **r}) + "\n"  # noqa: E731
+    submitted.write_text(line(name="dsync-SIM01") + line(event="started"))
+    info, s = steps(log)
+    assert s[1]["state"] == "running" and "6379488 started" in s[1]["detail"] and info["command"] == ""
+    submitted.write_text(submitted.read_text() + line(event="ended", exit_code=1))
+    info, s = steps(log)
+    assert s[1]["state"] == "failed" and "exit code 1 before recording anything" in s[1]["detail"]
+    assert info["command"] == "tb etb copy $SRC $WORK --only $COPY_ONLY"   # given again, once the cause is fixed
+    submitted.write_text(line(name="dsync-SIM01") + line(event="started") + line(event="ended", exit_code=0))
+    info, s = steps(log)   # a preview (DRYRUN=1): nothing to show
+    assert s[1]["state"] == "next" and info["command"] == "tb etb copy $SRC $WORK --only $COPY_ONLY"
+
+
+def test_the_copy_without_src(tmp_path, monkeypatch):
+    """1pctCO2-bgc: etb-env.sh found no single source folder, SRC empty: the copy would copy nothing."""
+    log = tmp_path / "runs.jsonl"
+    log.write_text("")
+    monkeypatch.setenv("ETB_SIMU", "SIM01")
+    monkeypatch.setenv("ETB_SRC", "")
+    info, s = steps(log)
+    assert "SRC not set" in s[1]["detail"] and info["command"].startswith("ls -d ")
+    assert info["command"].endswith("/*/IGCM_OUT/*/PROD/*/SIM01")
+    monkeypatch.setenv("ETB_SIMU", "OTHER")   # the shell is on another simulation: its SRC says nothing of this one
+    assert steps(log)[0]["command"] == "tb etb copy $SRC $WORK --only $COPY_ONLY"
+    monkeypatch.setenv("ETB_SIMU", "SIM01")
+    monkeypatch.setenv("ETB_SRC", "/ccc/src/SIM01")
+    assert steps(log)[0]["command"] == "tb etb copy $SRC $WORK --only $COPY_ONLY"
 
 
 def test_a_fix_on_the_drs_files_after_the_final_gate(tmp_path, monkeypatch):
