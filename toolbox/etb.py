@@ -787,6 +787,44 @@ def _repack_shard(argv: list[str]) -> tuple[int, int] | None:
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
+def _repack_progress(runs: list[dict], running: list[dict]) -> str:
+    """'n/total files, p% of the data, ~t left' over the latest run of each repack shard (or the whole run): each
+    run's file list ($RUN/repack[-x][-again].list[.shard-kofK], in its command) and the files repack-job.sh records
+    as done next to it (.done). The data, not the number of files: the biggest files go first. Time left: the
+    slowest shard still running. '' if unknown (no list in the command, e.g. a run without repack-job.sh)."""
+    files = done = 0
+    data = data_done = 0.0
+    left = []
+    for run in runs:
+        listed = next((a for a in run["argv"] if re.search(r"/repack(?:-x)?(?:-again)?\.list(?:\.shard-\d+of\d+)?$", a)),
+                      None)
+        if not listed:
+            continue
+        try:
+            names = [n for n in Path(listed).read_text().splitlines() if n]
+            finished = set(Path(listed.replace(".list", ".done", 1)).read_text().splitlines())
+        except OSError:
+            continue
+
+        def size(name):
+            try:
+                return os.stat(name).st_size
+            except OSError:
+                return 0
+        sizes = {n: size(n) for n in names}
+        mine, mine_done = sum(sizes.values()), sum(sizes[n] for n in names if n in finished)
+        files, done = files + len(names), done + sum(n in finished for n in names)
+        data, data_done = data + mine, data_done + mine_done
+        if run in running and mine_done:
+            spent = (datetime.now(UTC) - datetime.fromisoformat(run["start"])).total_seconds()
+            if spent > 0 and mine > mine_done:
+                left.append((mine - mine_done) / (mine_done / spent))
+    if not files:
+        return ""
+    text = f"{done}/{files} files" + (f", {100 * data_done / data:.0f}% of the data" if data else "")
+    return text + (f", ~{_duration(max(left))} left" if left else "")
+
+
 def _plan_path(run: dict) -> str:
     return str(Path(run.get("cwd") or ".") / run["argv"][2]) if len(run["argv"]) > 2 else ""
 
@@ -1295,8 +1333,10 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         running = [r for r in group if states[r["run_id"]] == "running"]
         if running:
             ks = ", ".join(f"{_repack_shard(r['argv'])[0]}/{total}" for r in running)
+            progress = "" if check else _repack_progress(group, running)
             return ("running", f"{what}, shard{'s' if len(running) > 1 else ''} {ks} running since "
-                               f"{running[0]['start'][:16].replace('T', ' ')}", running[0], "")
+                               f"{running[0]['start'][:16].replace('T', ' ')}" + (f": {progress}" if progress else ""),
+                    running[0], "")
         if all(finished(r) for r in group) and len(group) == total:
             return None
         bad = next((r for r in group if not finished(r)), None)
@@ -1355,6 +1395,8 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
     elif reals:
         run = reals[-1]
         from_run(5, run, "cmip7repack")
+        if steps[5]["state"] == "running" and (progress := _repack_progress([run], [run])):
+            steps[5]["detail"] += f": {progress}"
         if steps[5]["state"] in ("dead", "failed") and (repack_shards or repack_job):
             steps[5]["command"] = f"RESUME=1 {repack_shards}" if repack_shards else repack_job
     elif tries and (group := repack_group(tries))[1] and (pending := repack_shards_state(*group, preview=True)):

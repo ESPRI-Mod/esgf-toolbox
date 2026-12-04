@@ -1584,3 +1584,30 @@ def test_a_trailing_slash_in_the_simulation_name(tmp_path):
     milestone_line(log, "SIM01", "copied", "2026-11-01", src="/ccc/src/SIM01", work="/data/work/SIM01", files=5042)
     data = json.loads(runner.invoke(etb.app, ["todo", "SIM01/", "--log", str(log), "--json"]).output)
     assert data["simu"] == "SIM01" and data["steps"][0]["state"] == "done"
+
+
+def test_the_repack_shards_show_their_progress_and_time_left(tmp_path):
+    """Repack jobs take hours: like the fix, files and data done (repack-job.sh's .done next to each shard's list)
+    and the time left of the slowest shard."""
+    log, work = tmp_path / "runs.jsonl", tmp_path / "work"
+    work.mkdir()
+    copied(log)
+    started = (datetime.now(UTC) - timedelta(hours=1)).replace(microsecond=0).isoformat()
+    for k, files in ((1, {"a.nc": 300, "b.nc": 100}), (2, {"c.nc": 200, "d.nc": 200})):
+        for name, size in files.items():
+            (work / name).write_bytes(b"x" * size)
+        listed = tmp_path / f"repack.list.shard-{k}of2"
+        listed.write_text("".join(f"{work / n}\n" for n in files))
+        (tmp_path / f"repack.done.shard-{k}of2").write_text(f"{work / next(iter(files))}\n")   # the biggest first
+        run_id = f"r{k}"
+        argv = ["sh", "-c", "list=$1 cores=$2 option=$3 done=$4; xargs ... cmip7repack ...", "_", str(listed), "16",
+                "-o", str(listed).replace(".list", ".done"), "-z", "2", f"{RUN_DIR}/x"]
+        with log.open("a") as out:
+            out.write(json.dumps({"run_id": run_id, "time": started, "event": "start", "argv": argv}) + "\n")
+        beat = etb._alive_dir(log) / run_id
+        beat.parent.mkdir(exist_ok=True)
+        beat.touch()
+    s = steps(log)[1]
+    assert s[5]["state"] == "running"
+    # shard 1: 300 of 400 bytes in 1 h -> 20 min left; shard 2: 200 of 400 -> 1 h left: the slowest one
+    assert s[5]["detail"].endswith(": 2/4 files, 62% of the data, ~1.0 h left")
