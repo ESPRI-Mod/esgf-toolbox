@@ -273,6 +273,11 @@ def rules_digest_command():
     typer.echo(digest)
 
 
+def _simu_name(value: str | None) -> str | None:
+    """A simulation name as etb copy records it (the name of WORK): tab completion's trailing / removed."""
+    return value.rstrip("/") if value else value
+
+
 def read_runs(log: Path) -> list[dict]:
     """Merge start/end records into one dict per run, oldest first. A run without "end" is still running
     or was killed without notice (e.g. SIGKILL at a job time limit)."""
@@ -454,7 +459,7 @@ def copy_command(
     src: Annotated[Path, typer.Argument(help="the simulation output directory (source, left untouched)")],
     work: Annotated[Path, typer.Argument(help="the copy in the shared work directory, e.g. .../work/$SIMU")],
     log: LogOption = DEFAULT_LOG,
-    simu: Annotated[str | None, typer.Option(help="simulation name; default: the name of WORK")] = None,
+    simu: Annotated[str | None, typer.Option(help="simulation name; default: the name of WORK", callback=_simu_name)] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="show what would be copied, copy nothing")] = False,
     only: Annotated[list[str] | None, typer.Option(
         "--only", help="copy only this sub-folder of SRC, e.g. CMIP7 (not MONITORING); may be repeated")] = None,
@@ -549,7 +554,7 @@ def _copy_tree(src: Path, work: Path, simu: str, log: Path, only: list[str], *, 
 
 @app.command("done")
 def done_command(
-    simu: Annotated[str, typer.Argument(help="simulation name, as used by etb copy")],
+    simu: Annotated[str, typer.Argument(help="simulation name, as used by etb copy", callback=_simu_name)],
     milestone: Annotated[str, typer.Argument(help="fixed, linked, published or src-removed")],
     log: LogOption = DEFAULT_LOG,
     note: Annotated[str | None, typer.Option(help="free text saved with the milestone")] = None,
@@ -1572,7 +1577,7 @@ def _simulations(log: Path, runs: list[dict]) -> dict[str, list[dict]]:
 
 @app.command("todo")
 def todo_command(
-    simu: Annotated[str | None, typer.Argument(help="one simulation, step by step; default: one line each")] = None,
+    simu: Annotated[str | None, typer.Argument(help="one simulation, step by step; default: one line each", callback=_simu_name)] = None,
     log: LogOption = DEFAULT_LOG,
     later: Annotated[bool, typer.Option("--later", help="the published ones, waiting to remove the source")] = False,
     show_all: Annotated[bool, typer.Option("--all", help="every simulation, finished and abandoned included")] = False,
@@ -1645,7 +1650,7 @@ def todo_command(
 
 @app.command("reopen")
 def reopen_command(
-    simu: Annotated[str, typer.Argument(help="simulation name, as used by etb copy")],
+    simu: Annotated[str, typer.Argument(help="simulation name, as used by etb copy", callback=_simu_name)],
     log: LogOption = DEFAULT_LOG,
     note: Annotated[str | None, typer.Option(help="why, e.g. the new version and what it fixes")] = None,
 ):
@@ -1714,7 +1719,7 @@ RunOption = Annotated[Path | None, typer.Option("--run", help="the simulation's 
 
 @app.command("abandon")
 def abandon_command(
-    simu: Annotated[str, typer.Argument(help="simulation name, as used by etb copy")],
+    simu: Annotated[str, typer.Argument(help="simulation name, as used by etb copy", callback=_simu_name)],
     log: LogOption = DEFAULT_LOG,
     note: Annotated[str | None, typer.Option(help="why, e.g. wrong simulation, broken time axis")] = None,
     delete: DeleteOption = False,
@@ -1743,7 +1748,7 @@ def abandon_command(
 
 @app.command("restart")
 def restart_command(
-    simu: Annotated[str, typer.Argument(help="simulation name, as used by etb copy")],
+    simu: Annotated[str, typer.Argument(help="simulation name, as used by etb copy", callback=_simu_name)],
     from_step: Annotated[int, typer.Option("--from", help="1: the copy; 3: QA; 5: repack; 6: DRS; 7: final QA; 8: mapfiles")],
     log: LogOption = DEFAULT_LOG,
     note: Annotated[str | None, typer.Option(help="why")] = None,
