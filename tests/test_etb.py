@@ -1575,3 +1575,12 @@ def test_a_fix_on_the_drs_files_after_the_final_gate(tmp_path, monkeypatch):
     milestone_line(log, "SIM01", "restarted", "2026-11-07", from_step=7)
     info, s = steps(log)
     assert s[7]["state"] == "next" and info["warnings"] == []
+
+
+def test_a_trailing_slash_in_the_simulation_name(tmp_path):
+    """CM6-ESMCO2-FT-pi.01: SIMU=CM6-ESMCO2-FT-pi.01/ (tab completion). etb copy recorded 'copied' under the name of
+    WORK, without the /; etb todo SIMU/ looked for 'CM6-ESMCO2-FT-pi.01/' and gave the copy again."""
+    log = tmp_path / "runs.jsonl"
+    milestone_line(log, "SIM01", "copied", "2026-11-01", src="/ccc/src/SIM01", work="/data/work/SIM01", files=5042)
+    data = json.loads(runner.invoke(etb.app, ["todo", "SIM01/", "--log", str(log), "--json"]).output)
+    assert data["simu"] == "SIM01" and data["steps"][0]["state"] == "done"
