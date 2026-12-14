@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the full ESGF pipeline (QA/QC + esgdrs + esgmapfile) on golden test files.
+# Run the full ESGF pipeline (QA/QC + esgdrs + esgmapfile + map2stac) on golden test files.
 # Expects golden files mounted at /data/{CMIP7,CMIP6,CORDEX-CMIP6}/
 #
 # Usage (local):
@@ -28,7 +28,7 @@ done
 DATA=${DATA:-/data}
 failures=0
 
-rm -rf /tmp/drs /tmp/mapfiles /tmp/*_in
+rm -rf /tmp/drs /tmp/mapfiles /tmp/stac /tmp/*_in
 mkdir -p /tmp/drs /tmp/mapfiles
 
 for proj_dir in "$DATA"/*/; do
@@ -54,7 +54,14 @@ for proj_dir in "$DATA"/*/; do
     cp -r "$proj_dir" "/tmp/${proj}_in"
     if esgdrs make upgrade -p "$p" --root /tmp/drs "/tmp/${proj}_in/"; then
         echo "--- esgmapfile ---"
-        esgmapfile make -p "$p" --outdir /tmp/mapfiles --no-checksum --directory "/tmp/drs/$drs_top"
+        # With checksums: the STAC item carries them (file:checksum), map2stac refuses a mapfile without.
+        esgmapfile make -p "$p" --outdir /tmp/mapfiles --directory "/tmp/drs/$drs_top"
+        echo "--- map2stac ---"
+        if ! map2stac /tmp/mapfiles/"$drs_top".*.map --data-node esgf.example.org \
+                --data-root /tmp/drs=esg_dataroot -o /tmp/stac; then
+            echo "FAILED: map2stac for $proj"
+            failures=$((failures + 1))
+        fi
     else
         echo "FAILED: esgdrs for $proj"
         failures=$((failures + 1))
@@ -70,6 +77,12 @@ if ls /tmp/mapfiles/*.map 1>/dev/null 2>&1; then
     done
 else
     echo "No mapfiles generated."
+fi
+if ls /tmp/stac/*.json 1>/dev/null 2>&1; then
+    echo "STAC items:"
+    for f in /tmp/stac/*.json; do
+        echo "  $(basename "$f")"
+    done
 fi
 
 if [ $failures -gt 0 ]; then

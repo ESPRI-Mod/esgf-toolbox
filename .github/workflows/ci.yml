@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   unit:
-    # Unit tests of the toolbox scripts (etb, esgf-toolbox-versions), on the host: no image build.
+    # Unit tests of the toolbox scripts (etb, esgf-toolbox-versions, map2stac), on the host: no image build.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

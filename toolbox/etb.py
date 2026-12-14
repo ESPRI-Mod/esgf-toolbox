@@ -327,8 +327,8 @@ def log_command(
 MILESTONES = {
     "copied": "deduplicate ATM/SRF, then QA -> fix loop until classify exits 0 (steps 2-5)",
     "fixed": "esgdrs make upgrade --link into the DRS (step 6)",
-    "linked": "final QA gate, mapfiles, publication (step 7)",
-    "published": "wait for the delay, then rm -r the source (step 10)",
+    "linked": "final QA gate, mapfiles, pre-test publication, publication (steps 7-10)",
+    "published": "wait for the delay, then rm -r the source (step 11)",
     "src-removed": "nothing: done",
 }
 
@@ -358,7 +358,8 @@ def read_milestones(log: Path) -> dict[str, list[dict]]:
 # etb-env.sh adds {"event": "started", "job_id", ...} and, at its end, {"event": "ended", "exit_code", ...}: a job
 # that stops before recording anything (no SRC, ...) or still in its first part (dsync before its check) is seen.
 SUBMITTED = "submitted.jsonl"
-JOB_STEP = (("dsync", 1), ("qafinal", 7), ("qa", 3), ("apply", 4), ("repack", 5), ("mapfile", 8))  # -r name
+JOB_STEP = (("dsync", 1), ("qafinal", 7), ("qa", 3), ("apply", 4), ("repack", 5), ("mapfile", 8),
+            ("stac", 9))  # -r name
 QUEUED_DAYS = 2  # an older submission with no run since: cancelled or lost, forgotten
 
 
@@ -576,11 +577,12 @@ def done_command(
 # The command a milestone should be backed by in the run log, run between the previous milestone and it.
 # (copied is recorded by etb copy itself; src-removed happens outside the image.)
 EVIDENCE = {
-    "fixed": ("esgf-fix-tool apply", lambda argv: argv[1:2] == ["apply"] and "--dry-run" not in argv, True),
-    "linked": ("esgdrs make upgrade --link", lambda argv: argv[1:3] == ["make", "upgrade"] and "--link" in argv, True),
-    "published": ("esgmapfile make", lambda argv: argv[1:2] == ["make"], False),
+    "fixed": ("esgf-fix-tool apply", lambda argv: Path(argv[0]).name == "esgf-fix-tool" and argv[1:2] == ["apply"]
+              and "--dry-run" not in argv, True),
+    "linked": ("esgdrs make upgrade --link", lambda argv: Path(argv[0]).name == "esgdrs"
+               and argv[1:3] == ["make", "upgrade"] and "--link" in argv, True),
+    "published": ("esgmapfile make", lambda argv: _is_mapfile(argv), False),
 }
-EVIDENCE_TOOL = {"fixed": "esgf-fix-tool", "linked": "esgdrs", "published": "esgmapfile"}
 
 
 def _layout_warnings(work: str | None) -> list[str]:
@@ -631,8 +633,11 @@ def _undo_commands(reset: dict | None, found: list, work: str | None, w: str, rd
                         "# the DRS of this simulation (refused if a file there has lost its WORK link)")
     if n <= 7 and "final-qa" not in after and Path(f"{rd}/qa_final").is_dir():
         undo.append(f"mv {rd}/qa_final {rd}/qa_final.before-{day}   # the old final QA, set aside")
-    if n <= 8 and "mapfile" not in after and any(Path(f"{w}/Mapfiles").glob("*.map")):
-        undo.append(f"mv {w}/Mapfiles {w}/Mapfiles.before-{day}   # the old mapfiles, set aside")
+    mapfile_runs = [r for k, r in before if k == "mapfile"]
+    if n <= 8 and "mapfile" not in after and mapfile_runs:
+        for d in mapfile_dirs(mapfile_runs[-1]["argv"]):
+            if any(Path(d).glob("*.map")):
+                undo.append(f"mv {d} {d}.before-{day}   # the old mapfiles, set aside")
     return undo
 
 
@@ -660,7 +665,7 @@ def missing_evidence(records: list[dict], runs: list[dict], window=lambda milest
         earlier = [by_name[m]["time"] for m in order[:order.index(milestone)] if m in by_name]
         since = max([*earlier, window(milestone)])
         found = any(
-            Path(run["argv"][0]).name == EVIDENCE_TOOL[milestone] and matches(run["argv"])
+            matches(run["argv"])
             and run.get("exit_code") == 0 and since <= run.get("start", "") <= reached
             and (not needs_work or not work or any(work in a for a in run["argv"]))
             for run in runs if run.get("argv")
@@ -676,8 +681,9 @@ def missing_evidence(records: list[dict], runs: list[dict], window=lambda milest
 # Previews (--dry-run, esgdrs make tree, cmip7repack -x) never make a step done; they only move the
 # suggested command on to the real one. Each step carries the command to run next, ready to copy-paste.
 
-STEPS = ["copy", "deduplicate", "QA", "fix", "repack", "DRS", "final QA", "mapfiles", "publication", "rm SRC"]
-MILESTONE_STEP = {"copied": 1, "fixed": 5, "linked": 6, "published": 9, "src-removed": 10}
+STEPS = ["copy", "deduplicate", "QA", "fix", "repack", "DRS", "final QA", "mapfiles", "pre-test publication",
+         "publication", "rm SRC"]
+MILESTONE_STEP = {"copied": 1, "fixed": 5, "linked": 6, "published": 10, "src-removed": 11}
 PERMANENT = ("copied", "src-removed")  # done once per simulation, kept by etb reopen
 SYMBOL = {"done": "✓", "next": "▶", "running": "⧗", "dead": "†", "failed": "✗", "skipped": "–",
           "waiting": "…", "todo": "·"}
@@ -700,6 +706,39 @@ def _names(run: dict, simu: str, work: str | None) -> bool:
     return False
 
 
+# Step 8: the mapfiles go into the DRS, in a hidden folder of each variant folder of the simulation ($DRS_SIMU):
+# <variant>/.mapfiles/<dataset id>.v<version>.map. esgmapfile has one --outdir, so this loop runs it on each variant
+# folder, as one recorded command (one exit code for them all). Its log goes to RUN (--log): the recorded command
+# names the simulation's RUN folder, so etb todo knows whose it is (the DRS paths do not name the simulation).
+# esgmapfile skips dot folders when it scans (--ignore-dir), so .mapfiles is never taken for data.
+MAPFILES = ".mapfiles"
+MAPFILE_LOOP = ('p=$1; log=$2; n=$3; shift 3; rc=0; for d; do esgmapfile make -p "$p" --directory "$d" '
+                f'--outdir "$d/{MAPFILES}" --log "$log" --max-processes "$n" || rc=1; done; exit $rc')
+
+
+def mapfile_loop_command(project: str, log_dir: str, processes: str, dirs: str) -> str:
+    """The step-8 command: sh -c MAPFILE_LOOP _ PROJECT LOG_DIR PROCESSES VARIANT_DIR..."""
+    return f"tb sh -c '{MAPFILE_LOOP}' _ {project} {log_dir} {processes} {dirs}"
+
+
+def _mapfile_loop(argv: list[str]) -> bool:
+    return Path(argv[0]).name in ("sh", "bash") and argv[1:2] == ["-c"] and "esgmapfile make" in " ".join(argv[2:3])
+
+
+def _is_mapfile(argv: list[str]) -> bool:
+    return (Path(argv[0]).name == "esgmapfile" and argv[1:2] == ["make"]) or _mapfile_loop(argv)
+
+
+def mapfile_dirs(argv: list[str]) -> list[str]:
+    """Where a mapfile run wrote its mapfiles: <variant>/.mapfiles for each variant folder of the step-8 loop, or
+    the --outdir of a plain esgmapfile make (the flat WORK/Mapfiles of before)."""
+    if _mapfile_loop(argv):
+        return [f"{d.rstrip('/')}/{MAPFILES}" for d in argv[7:]] if argv[3:4] == ["_"] else []
+    if "--outdir" in argv[:-1]:
+        return [argv[argv.index("--outdir") + 1]]
+    return []
+
+
 def run_kind(argv: list[str], work: str | None) -> tuple[str, bool] | None:
     """What a recorded command is in the workflow, and whether it is only a preview."""
     name, sub = Path(argv[0]).name, argv[1] if len(argv) > 1 else ""
@@ -718,8 +757,10 @@ def run_kind(argv: list[str], work: str | None) -> tuple[str, bool] | None:
         return ("qa" if not work or any(_under(a, work) for a in argv[1:]) else "final-qa"), False
     if name == "esgdrs" and argv[1:3] in (["make", "upgrade"], ["make", "tree"]):
         return "drs", argv[2] == "tree"
-    if name == "esgmapfile" and sub == "make":
+    if _is_mapfile(argv):
         return "mapfile", False
+    if name == "map2stac":
+        return "stac", False
     if any("check_cmip7_packing" in a for a in argv):  # repack-job.sh CHECK=1, or the check without a job
         return "repack-check", False
     if any("cmip7repack" in a for a in argv):  # usually inside sh -c 'find ... | xargs cmip7repack -o'
@@ -750,6 +791,8 @@ def _job(name: str, simu: str) -> str | None:
 
 
 def _duration(seconds: float) -> str:
+    if seconds < 60:
+        return "<1 min"
     return f"{seconds / 3600:.1f} h" if seconds >= 3600 else f"{seconds / 60:.0f} min"
 
 
@@ -770,6 +813,61 @@ def _apply_progress(run: dict, running: bool = False) -> str:
     if running and 0 < done < total:
         spent = (datetime.now(UTC) - datetime.fromisoformat(run["start"])).total_seconds()
         text += f", ~{_duration(spent / done * (total - done))} left"
+    return text
+
+
+def _mapfile_files(variants: list[str], version: str | None) -> int:
+    """The files a mapfile run makes a line for: the *.nc of the latest version of each dataset under these variant
+    folders (or of VERSION when the run was given one). Dot folders and files/ are what esgmapfile skips too."""
+    total = 0
+    for variant in variants:
+        for top, dirs, _ in os.walk(variant):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d != "files"]
+            versions = sorted(d for d in dirs if re.fullmatch(r"v\d+", d))
+            if versions:
+                pick = f"v{version}" if version else versions[-1]
+                try:
+                    total += sum(n.endswith(".nc") for n in os.listdir(os.path.join(top, pick))) if pick in versions else 0
+                except OSError:
+                    pass
+                dirs[:] = [d for d in dirs if d not in versions]
+    return total
+
+
+def _mapfile_progress(run: dict) -> str:
+    """'n/total files (p%), f failed, ~t left' for a running step-8 loop: one line per file in the esgmapfile logs it
+    writes to RUN (--log), against the files of its variant folders. '' if unknown (a plain esgmapfile make)."""
+    argv = run["argv"]
+    if not _mapfile_loop(argv) or argv[3:4] != ["_"] or len(argv) < 8:
+        return ""
+    version = re.search(r"--version (\d+)", argv[2])
+    total = _mapfile_files(argv[7:], version and version.group(1))
+    try:
+        started = datetime.fromisoformat(run["start"]).timestamp()
+    except (KeyError, ValueError):
+        return ""
+    done = failed = 0
+    for log in Path(argv[5]).glob("esgmapfile-*.log"):
+        try:
+            if log.stat().st_mtime < started:  # an earlier run's
+                continue
+            with log.open(errors="replace") as lines:
+                for line in lines:  # esgprep pads the level to 7 characters: ":: SUCCESS ::", ":: ERROR   ::"
+                    level = re.match(r":: (SUCCESS|ERROR) *::", line)
+                    if level:
+                        done += 1
+                        failed += level.group(1) == "ERROR"
+        except OSError:
+            continue
+    if not total and not done:
+        return ""
+    text = f"{done}/{total} files ({100 * done / total:.0f}%)" if total else f"{done} files"
+    text += f", {failed} failed" if failed else ""
+    if 0 < done < total:
+        spent = datetime.now(UTC).timestamp() - started
+        text += f", ~{_duration(spent / done * (total - done))} left"
+    elif not done:
+        text += ", starting (loading the vocabularies)"
     return text
 
 
@@ -938,10 +1036,51 @@ def _output(argv: list[str]) -> str | None:
     return None
 
 
+STAC_SUMMARY = "map2stac.json"  # map2stac writes it next to the items
+
+
+def _stac_summary(stac_dir: str, run: dict) -> dict | None:
+    """What a map2stac run found, from the summary it leaves next to the items (None: none, or an earlier run's):
+    {"validated": bool, "text": "12 valid, 2 invalid, 1 not built"}."""
+    try:
+        summary = json.loads(Path(stac_dir, STAC_SUMMARY).read_text())
+    except (OSError, ValueError):
+        return None
+    if summary.get("time", "") < run.get("start", "")[:19]:
+        return None
+    parts = ([f"{summary.get('valid', 0)} valid", f"{summary.get('invalid', 0)} invalid"] if summary.get("validated")
+             else [f"{summary.get('built', 0)} built"])
+    if summary.get("not_built"):
+        parts.append(f"{summary['not_built']} not built")
+    return {"validated": bool(summary.get("validated")), "text": ", ".join(parts)}
+
+
+def _stac_progress(stac_dir: str, run: dict) -> str:
+    """'n/total mapfiles (p%), i invalid, ~t left' for a running map2stac, from the summary it rewrites after each
+    mapfile. '' if unknown (not started writing yet, or an earlier run's summary)."""
+    try:
+        summary = json.loads(Path(stac_dir, STAC_SUMMARY).read_text())
+        started = datetime.fromisoformat(run["start"])
+    except (OSError, ValueError, KeyError):
+        return ""
+    if summary.get("time", "") < run.get("start", "")[:19] or summary.get("finished", True):
+        return ""
+    done, total = summary.get("done", 0), summary.get("mapfiles", 0)
+    if not total:
+        return ""
+    text = f"{done}/{total} mapfiles ({100 * done / total:.0f}%)"
+    bad = [f"{summary[k]} {k.replace('_', ' ')}" for k in ("invalid", "not_built") if summary.get(k)]
+    text += "".join(f", {b}" for b in bad)
+    if 0 < done < total:
+        spent = (datetime.now(UTC) - started).total_seconds()
+        text += f", ~{_duration(spent / done * (total - done))} left"
+    return text
+
+
 def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months: int, today: date) -> dict:
     """Each step of one simulation: state, detail, date and the command to run; the current step."""
-    # reopen / restart start a new window for the steps they reset: restart --from N resets steps N-10 (--from 1:
-    # every step), reopen steps 3-10. A step only counts what happened after the latest reset reaching it.
+    # reopen / restart start a new window for the steps they reset: restart --from N resets steps N-11 (--from 1:
+    # every step), reopen steps 3-11. A step only counts what happened after the latest reset reaching it.
     resets = sorted((r for r in records if r["milestone"] in ("reopened", "restarted")), key=lambda r: r["time"])
     window = resets[-1]["time"] if resets else ""
 
@@ -1455,35 +1594,67 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         put(7, "todo", "final QA on the DRS", command=alt(final_job, f"tb esgqa {QA_TESTS} -b /files/ -o {rd}/qa_final $DRS_SIMU"
                                                           + (f" && tb esgf-fix-tool classify {rd}/qa_final/qa_result_*[0-9a-f].json --final"
                                                              if final_job else "")))
-    # 8 mapfiles: one per dataset, flat in WORK/Mapfiles, for the publication
-    mapdir = f"{w}/Mapfiles"
+    # 8 mapfiles: one per dataset, in <variant>/.mapfiles of the DRS (each variant folder of $DRS_SIMU)
     mapfile_job = _job("MAPFILE", simu)
-    if (run := last("mapfile", step=8)[1]):
-        maps = len(list(Path(mapdir).glob("*.map"))) if work else 0
-        from_run(8, run, "esgmapfile make", ok=("done", f"{maps} mapfiles in {mapdir}"))
+    mapfile_run = last("mapfile", step=8)[1]
+    mapdirs = mapfile_dirs(mapfile_run["argv"]) if mapfile_run else []
+    where = ", ".join(mapdirs) if mapdirs else f"<variant>/{MAPFILES} of the DRS"
+    if mapfile_run:
+        maps = sum(len(list(Path(d).glob("*.map"))) for d in mapdirs)
+        from_run(8, mapfile_run, "esgmapfile make", ok=("done", f"{maps} mapfiles in {where}"))
+        if steps[8]["state"] == "running" and (progress := _mapfile_progress(mapfile_run)):
+            steps[8]["detail"] += f": {progress}"
         if steps[8]["state"] == "dead" and mapfile_job:
             steps[8]["command"] = mapfile_job
     else:
-        put(8, "todo", f"one mapfile per dataset, flat in {mapdir} (checksums: better as a job)",
-            command=alt(mapfile_job, f"tb esgmapfile make -p $PROJECT --directory $DRS_SIMU --outdir {mapdir} "
-                                     f"--max-processes 8"))
-    # 9 publication: from the ESGF VM, outside the image
-    if "published" in reached:
-        put(9, "done", "milestone published", reached["published"])
+        put(8, "todo", f"one mapfile per dataset, in <variant>/{MAPFILES} of the DRS (checksums: better as a job)",
+            command=alt(mapfile_job, mapfile_loop_command("$PROJECT", rd, "8", "$DRS_SIMU")))
+    # 9 pre-test publication: the STAC items esgpublish would send, built from the mapfiles and validated against
+    # the schema esgvoc generates, offline (map2stac). Only a run after the latest mapfiles counts.
+    stac_dir = f"{rd}/stac"
+    stac_job = _job("STAC", simu)
+    stac_here = (f"tb map2stac {' '.join(mapdirs) or '$DRS_SIMU'} --data-node $ESGF_DATA_NODE "
+                 f"--data-root $DRS_ROOT=$ESGF_DATA_ROOT --esgvoc-schema -o {stac_dir}")
+    stac_run = last("stac", step=9)[1]
+    if stac_run and mapfile_run and stac_run.get("start", "") < mapfile_run.get("start", ""):
+        put(9, "todo", "mapfiles made again since the last map2stac: test them again", command=alt(stac_job, stac_here))
+    elif stac_run:
+        summary = _stac_summary(stac_dir, stac_run) if work else None
+        found_text = f": {summary['text']}" if summary else ""
+        code = stac_run.get("exit_code")
+        problems = {1: "items not valid against the schema", 3: "mapfiles that could not be made into an item"}
+        from_run(9, stac_run, "map2stac", ok=("done", f"STAC items{found_text or ' built'} in {stac_dir}"),
+                 fail=f"map2stac exit {code}: {problems.get(code, 'error')}{found_text}",
+                 look=f"grep -B3 -A8 -e '\"status\": \"invalid\"' -e '\"status\": \"not built\"' "
+                      f"{stac_dir}/{STAC_SUMMARY} | head -80")
+        if steps[9]["state"] == "done" and summary and not summary["validated"]:
+            put(9, "todo", "items built but not validated: map2stac --esgvoc-schema", stac_run,
+                command=alt(stac_job, stac_here))
+        if steps[9]["state"] == "dead" and stac_job:
+            steps[9]["command"] = stac_job
+        if steps[9]["state"] == "running" and (progress := _stac_progress(stac_dir, stac_run)):
+            steps[9]["detail"] += f": {progress}"
     else:
-        put(9, "todo", f"publish from the ESGF VM with {mapdir}/*.map, then record it",
+        put(9, "todo", f"build the STAC items from the mapfiles ({where}), validate them against the esgvoc "
+                       "schema (offline)",
+            command=alt(stac_job, stac_here))
+    # 10 publication: from the ESGF VM, outside the image
+    if "published" in reached:
+        put(10, "done", "milestone published", reached["published"])
+    else:
+        put(10, "todo", f"publish from the ESGF VM with the mapfiles in {where}, then record it",
             command=f"tb etb done {simu} published")
     removable = None
     if "src-removed" in reached:
-        put(10, "done", "milestone src-removed", reached["src-removed"])
+        put(11, "done", "milestone src-removed", reached["src-removed"])
     elif "published" in reached:
         removable = _add_months(date.fromisoformat(reached["published"]["time"][:10]), months)
         days = (removable - today).days
         if days <= 0:
-            put(10, "next", f"the source can be removed since {removable}",
+            put(11, "next", f"the source can be removed since {removable}",
                 command=f"rm -r {src} && tb etb done {simu} src-removed")
         else:
-            put(10, "waiting", f"rm -r the source possible from {removable} (in {days} days)")
+            put(11, "waiting", f"rm -r the source possible from {removable} (in {days} days)")
 
     # a milestone vouches for the steps before it, even those the log does not show
     milestones = [m for m in reached if m != "src-removed"]
@@ -1512,8 +1683,9 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
         elif waiting:
             put(i, "running", f"{len(waiting)} job{s(waiting)} submitted"
                               f" {waiting[0]['time'][:16].replace('T', ' ')}, waiting in the queue: {ids(waiting)}"
-                              f" (ccc_mpp -u $USER); cancelled (ccc_mdel)? then remove {'them' if s(waiting) else 'it'}"
-                              f" from {queued_dir}/{SUBMITTED}", waiting[0])
+                              f" (ccc_mpp -u $USER); no longer listed there? it ended before its script started"
+                              f" (ccc_macct <id>; its -o/-e folder missing?); cancelled (ccc_mdel) or ended so:"
+                              f" remove {'them' if s(waiting) else 'it'} from {queued_dir}/{SUBMITTED}", waiting[0])
         elif failed and steps[i]["state"] not in ("done", "skipped"):
             put(i, "failed", f"job{s(failed)} {ids(failed)} ended with exit code"
                              f" {' '.join(str(j['ended'].get('exit_code')) for j in failed)} before recording anything:"
@@ -1523,8 +1695,8 @@ def steps_of(simu: str, records: list[dict], runs: list[dict], log: Path, months
     active = [i for i in STEPS_RANGE if steps[i]["state"] in ("running", "dead")]
     current = active[-1] if active else next(
         (i for i in STEPS_RANGE if steps[i]["state"] not in ("done", "skipped")), None)
-    # the operator went on past a blocked QA (something of steps 5-8 in the log): follow them, step 3 stays ✗
-    went_on = any(k in ("repack", "drs", "final-qa", "final-classify", "mapfile") and start >= since(5)
+    # the operator went on past a blocked QA (something of steps 5-9 in the log): follow them, step 3 stays ✗
+    went_on = any(k in ("repack", "drs", "final-qa", "final-classify", "mapfile", "stac") and start >= since(5)
                   for k, _, start in found + previews) or any(m in reached for m in ("fixed", "linked"))
     if current in (3, 4) and steps[3]["state"] == "failed" and went_on:
         current = next((i for i in range(5, len(STEPS) + 1) if steps[i]["state"] not in ("done", "skipped")), None)
@@ -1806,7 +1978,7 @@ def restart_command(
               removed from RUN (qa_*, fixplan_*, fixlog*). WORK is kept: fixes already applied stay.
     --from 5|6|7|8  from the repack, the DRS, the final QA or the mapfiles, keeping the steps before (a repack to
               redo, a DRS made too early...). What the later steps left on disk is not removed here: etb todo
-              gives the commands first (remove the DRS of this simulation, set qa_final and Mapfiles aside),
+              gives the commands first (remove the DRS of this simulation, set qa_final and the mapfiles aside),
               until each step is redone.
     SRC is never touched. --from 1 or 3 is refused once the simulation is linked into the DRS (--from 5 or 6:
     the DRS is removed first). Refused once published: unpublish it on ESGF first, then etb reopen."""
@@ -1818,14 +1990,14 @@ def restart_command(
         raise typer.Exit(2)
     records, info = _known(simu, log)
     steps = {s["step"]: s for s in info["steps"]}
-    if steps[9]["state"] == "done":
+    if steps[10]["state"] == "done":
         typer.echo(f"etb: {simu} is published: unpublish it on ESGF first, then etb reopen {simu}", err=True)
         raise typer.Exit(2)
     if steps[6]["state"] == "done" and from_step < 5:
         typer.echo(f"etb: {simu} is linked into the DRS: --from 5 or 6 (the DRS is removed first), or etb reopen "
                    f"{simu} for a new version", err=True)
         raise typer.Exit(2)
-    if from_step == 1 and steps[10]["state"] == "done":
+    if from_step == 1 and steps[11]["state"] == "done":
         typer.echo(f"etb: the source of {simu} was removed: nothing to copy again", err=True)
         raise typer.Exit(2)
     if from_step == 3 and steps[4]["state"] == "done" and steps[4]["detail"] != "not needed":
@@ -1847,8 +2019,11 @@ def restart_command(
     _milestone(log, simu, "restarted", from_step=from_step, note=note, removed=removed)
     if from_step == 1:
         typer.echo(f"{simu}: restarted from the copy; next: etb copy {info['src'] or '$SRC'} {work or '$WORK'}")
-    else:
+    elif from_step == 3:
         typer.echo(f"{simu}: restarted from QA; next: QA iteration 1 on {work or '$WORK'} (step 3)")
+    else:
+        typer.echo(f"{simu}: restarted from step {from_step} ({STEPS[from_step - 1]}); next: etb todo {simu} "
+                   "(first what to undo, then the command)")
 
 
 if __name__ == "__main__":

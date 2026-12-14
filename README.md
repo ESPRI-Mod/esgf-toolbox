@@ -12,11 +12,17 @@ Docker image bundling ESGF climate data tools for pre-publication workflows. Des
 | [esgvoc](https://github.com/ESPRI-Mod/esgvoc) | ESGF controlled vocabularies (pre-downloaded for offline use) |
 | [esgf-qa](https://pypi.org/project/esgf-qa/) (esgqa) | Run compliance-checker QA over a whole directory tree, with parallel runs and resumable results |
 | [esgf-fix-tool](https://github.com/ESPRI-Mod/esgf-fix-tool) | Fix CMIP7 files from an esgqa report with reviewed rules (classify → plan → apply) |
+| [esg-publisher](https://github.com/ESGF/esg-publisher) (esgcet: esgpublish, esgunpublish…) | The ESGF publisher, whole. `map2stac` (below) runs its code to build and check STAC items offline |
 
 Pre-installed vocabulary snapshots: `universe@latest`, `cmip6@latest`, `cmip6plus@latest`, `cmip7@latest`, `cordex-cmip6@latest`.
 
 esgf-fix-tool is installed from the wheel of its latest [GitHub release](https://github.com/ESPRI-Mod/esgf-fix-tool/releases)
 (`make build ESGF_FIX_TOOL_VERSION=v0.1.0` to choose one).
+
+esg-publisher is installed from its latest [PyPI release](https://pypi.org/project/esgcet/) (the `esgcet` package;
+`make build ESGCET_VERSION=5.5.4` to choose one). `make build` asks PyPI for the latest release, so a new release
+of the publisher is picked up by the next build, with no change here: the image carries the publisher as it is,
+nothing of it is copied or rewritten in this repository.
 
 The latest CF Standard Name Table is downloaded at build time to `/opt/cf/cf-standard-name-table.xml` (`$CF_STANDARD_NAME_TABLE`).
 
@@ -26,8 +32,8 @@ A single `Dockerfile` builds both variants as separate targets, so they always s
 
 | Variant | Target | Compressed (`make save`) | Uncompressed (`docker images`) | Description |
 |---|---|---|---|---|
-| `latest` | `latest` (default) | ~161 MB | ~549 MB | Includes the `uv` package manager. Use this if you need to install additional Python packages inside the container. |
-| `slim` | `slim` | ~141 MB | ~498 MB | No `uv`, no `__pycache__`, no type stubs. Use this for production deployment. |
+| `latest` | `latest` (default) | ~247 MB | ~817 MB | Includes the `uv` package manager. Use this if you need to install additional Python packages inside the container. |
+| `slim` | `slim` | ~226 MB | ~764 MB | No `uv`, no `__pycache__`, no type stubs (but globus_sdk's, which it reads at runtime). Use this for production deployment. |
 
 Both variants drop the test suites bundled inside Python packages. Tools are available directly on `$PATH` via the activated venv.
 
@@ -113,15 +119,15 @@ etb todo                            # one line per simulation that needs somethi
 etb todo $SIMU                      # that simulation, step by step
 etb todo --later                    # published, waiting for the delay before rm SRC
 etb todo --all                      # every simulation, finished ones included
-etb reopen $SIMU --note "v2: ..."   # a new version: steps 3-10 start again from now
+etb reopen $SIMU --note "v2: ..."   # a new version: steps 3-11 start again from now
 etb abandon $SIMU [--delete]        # drop it (wrong simulation...); --delete removes WORK and RUN
 etb restart $SIMU --from N         # start again from step N: 1 copy, 3 QA, 5 repack, 6 DRS, 7 final QA, 8 mapfiles
 ```
 
 ```text
-CM6-ESMCO2-FT-amip-r1            ✓✓✗✗······  BLOCKED   step 4 fix: fix iteration 4: dry run done, nothing would change — 75 files: would c…
-CM6-ESMCO2-FT-hist.02            ✓✓⧗·······  RUNNING   step 3 QA: QA iteration 1 running since 2026-11-27 15:20
-FT-1pctCO2-CO2conc-01            ✓✓✓✓▶·····  TO DO     step 5 repack: preview first (-x), as jobs
+CM6-ESMCO2-FT-amip-r1            ✓✓✗✗·······  BLOCKED   step 4 fix: fix iteration 4: dry run done, nothing would change — 75 files: would c…
+CM6-ESMCO2-FT-hist.02            ✓✓⧗········  RUNNING   step 3 QA: QA iteration 1 running since 2026-11-27 15:20
+FT-1pctCO2-CO2conc-01            ✓✓✓✓▶······  TO DO     step 5 repack: preview first (-x), as jobs
   details, commands and warnings: etb todo <SIMU>
 (+ 1 waiting for the delay: etb todo --later; 0 done or abandoned: etb todo --all)
 ```
@@ -177,7 +183,8 @@ the simulation name:
   the real apply (e.g. `SIMU={simu} SHARDS=auto bash /path/apply-job.sh`, run on the login node: it writes the
   plan if needed and submits the shards). A dry run, like a real apply, is done when all its shards are; a shard
   that was killed, failed or never ran is suggested again on its own (`DRYRUN=1 SHARD=k/K <ETB_JOB_APPLY>`);
-- `ETB_JOB_COPY`: the copy; the job ends with the `etb copy` check, which records the milestone `copied`.
+- `ETB_JOB_COPY`: the copy; the job ends with the `etb copy` check, which records the milestone `copied`;
+- `ETB_JOB_STAC`: the pre-test publication (step 9, `map2stac` on the mapfiles); also after a dead one.
 
 A site's environment script sets them, e.g. `ETB_JOB_QA='SIMU={simu} ccc_msub -r qa-{simu} /path/qa-job.sh'`.
 
@@ -186,7 +193,7 @@ give its command again, the submission may write one line in `RUN/submitted.json
 "job_id": …, "name": "<-r name>", "simu": …}`); on TGCC, `etb_msub` (etb-env.sh) does it for the commands above.
 The step then shows as in progress, "waiting in the queue", until a run of the simulation starts (forgotten after
 two days: a cancelled job). The step is found from the job name: `dsync`, `qa`, `apply`, `repack`, `qafinal`,
-`mapfile`. In the job, etb-env.sh adds `{"event": "started", "job_id": …}` and, at its end,
+`mapfile`, `stac`. In the job, etb-env.sh adds `{"event": "started", "job_id": …}` and, at its end,
 `{"event": "ended", "exit_code": …}`: a job started with nothing recorded yet (the copy job's dsync, before its check)
 shows as in progress, and one that ended with an error before recording anything (e.g. `SRC not set`) as failed,
 its log to read and its command given again. The file is `<dir of the shared log>/_runs/SIMU/submitted.jsonl`, known
@@ -211,7 +218,7 @@ line to copy when all is normal):
 "Without a job": the same step on the login node, for a short step (a few files: a job and its cores would take
 longer to get than the step itself). "If you decide to go on": when the QA is blocked (classify exit 20, 21, 40…)
 and the operator decides the rest can wait (files held out of WORK, an upstream finding), the next step. Step 3 stays
-✗ as a reminder; once something of steps 5-8 is in the log, `etb todo` follows from there.
+✗ as a reminder; once something of steps 5-9 is in the log, `etb todo` follows from there.
 
 While `apply` runs (or after it stopped), the fix step shows how far it got, e.g. `1240/3033 files (41%),
 3 failed, ~2.3 h left`: the files of its plan, against the lines of its fixlog that carry its own `etb_run_id`
@@ -239,8 +246,9 @@ CM6-ESMCO2-FT-esm-pi.01   (last milestone copied 2026-11-02)
   · 6 DRS
   · 7 final QA
   · 8 mapfiles
-  · 9 publication
-  · 10 rm SRC
+  · 9 pre-test publication
+  · 10 publication
+  · 11 rm SRC
   -> step 3 QA: iteration 2: classify exit 20, new_rule: rule or review needed, PR on esgf-fix-tool
      tb esgf-fix-tool classify /ccc/work/.../_runs/CM6-ESMCO2-FT-esm-pi.01/qa_2/qa_result_*[0-9a-f].json --previous /ccc/work/.../_runs/CM6-ESMCO2-FT-esm-pi.01/qa_1/qa_result_*[0-9a-f].json --show 30
 ```
@@ -250,10 +258,40 @@ anyway), `…` waiting for the delay, `·` not yet. The steps are read from the 
 recorded in the log: 1 copy, 2 deduplicate, 3-4 the QA -> fix loop (iteration number, `classify` decision; done when `classify`
 exits 0), 5 repack (the real run as `$ETB_JOB_REPACK` when set, files in parallel; with `$ETB_JOB_REPACK_SHARDS`, e.g. `SIMU={simu} SHARDS=auto bash /path/repack-job.sh`, the preview `DRYRUN=1 …` and the real run over several jobs, followed together; then the packing check, `CHECK=1 …` or `check_cmip7_packing` on every file, which lists the
 files not packed in `<RUN>/repack-check.failed*` and suggests repacking them again, `AGAIN=1 <ETB_JOB_REPACK>`, then
-checking again: the milestone only once the check passes), 6 esgdrs, 7 the final QA gate on the version directories of the DRS (`esgqa -b /files/`; `classify --final` exits 0; `$ETB_JOB_FINAL_QA` for a job), 8 the mapfiles (one per dataset, flat in
-`<WORK>/Mapfiles`, for the publication; `$ETB_JOB_MAPFILE` for a job), 9 publication, 10 rm SRC. Previews never count (`--dry-run`, `esgdrs make tree`,
+checking again: the milestone only once the check passes), 6 esgdrs, 7 the final QA gate on the version directories of the DRS (`esgqa -b /files/`; `classify --final` exits 0; `$ETB_JOB_FINAL_QA` for a job), 8 the mapfiles (one per dataset, in the DRS,
+in a hidden folder of each variant folder: `<variant>/.mapfiles/<dataset id>.v<version>.map`; `$ETB_JOB_MAPFILE` for
+a job; see below), 9 the pre-test publication (below), 10 publication, 11 rm SRC. Previews never count (`--dry-run`, `esgdrs make tree`,
 `cmip7repack -x`). A command belongs to a simulation when it names its WORK directory or a path with the
 simulation name as a whole component (`$RUN/qa_1/...`). Something running or dead comes first in the next action.
+
+Step 8 runs esgmapfile once per variant folder of the simulation (`$DRS_SIMU`, one per activity), with
+`--outdir <variant>/.mapfiles` and `--log <RUN>`, as one recorded command (`tb sh -c '…for d; do esgmapfile make …;
+done…' _ $PROJECT <RUN> 8 $DRS_SIMU`): one exit code for them all, and the RUN folder it names tells `etb todo` whose
+it is (the DRS paths do not name the simulation). esgmapfile skips dot folders when it scans, so `.mapfiles` is never
+taken for data. While it runs, the step shows how far it got, e.g. `1240/2994 files (41%), ~25 min left`: the
+lines of its esgmapfile logs in RUN (one per file) against the files of the latest version of each dataset of those
+folders. Once done, it counts the mapfiles in those folders. Mapfiles made before, flat in `<WORK>/Mapfiles` by a
+plain `esgmapfile make --outdir`, are still understood.
+
+Step 9, the pre-test publication, runs `map2stac` (see "STAC item check" below) on those `.mapfiles` folders: the STAC
+items the publication will send, built by the publisher's own code and validated against the schema esgvoc
+generates for the project (`--esgvoc-schema`, as `esgvoc schema cmip7` does), offline, in `<RUN>/stac`. As a job
+when `$ETB_JOB_STAC` is set, with the same command without a job under it:
+
+```text
+  -> step 9 pre-test publication: build the STAC items from the mapfiles (<variant>/.mapfiles), validate them against the esgvoc schema (offline)
+     without a job (a short step, on the login node):
+       tb map2stac <variant>/.mapfiles --data-node $ESGF_DATA_NODE --data-root $DRS_ROOT=$ESGF_DATA_ROOT --esgvoc-schema -o <RUN>/stac
+     next, if everything is normal:
+       SIMU=… etb_msub … -r stac-… stac-job.sh
+```
+
+map2stac rewrites its summary (`<RUN>/stac/map2stac.json`) after each mapfile, so while it runs the step shows
+`12/40 mapfiles (30%), 1 invalid, ~6 min left`. Once done, the step says what map2stac found, from that summary:
+`STAC items: 41 valid, 0 invalid`. Items not valid (exit 1) or mapfiles that could not be made into an item (exit
+3) block it (✗), with the command that shows which and why. Mapfiles made again after it make it to do again; a run
+without `--esgvoc-schema` (built, not validated) too. `$ESGF_DATA_NODE` and `$ESGF_DATA_ROOT` (the data node, and
+the THREDDS dataroot name of `$DRS_ROOT`) only change the asset links of the items, not the validation.
 
 Running or dead: `etb run` and `etb copy` touch a heartbeat file (`.etb-runs.jsonl.alive/<run_id>`, next to the
 log) every minute while they run, and remove it at the end. A run with no end record and a heartbeat less than
@@ -283,7 +321,7 @@ left"; `UNDO` in the summary):
 ```text
 test -z "$(find <its DRS directories> -type f -links 1 | head -1)" && rm -rf <its DRS directories>
 mv <RUN>/qa_final <RUN>/qa_final.before-<date>
-mv <WORK>/Mapfiles <WORK>/Mapfiles.before-<date>
+mv <variant>/.mapfiles <variant>/.mapfiles.before-<date>   # each variant folder the mapfiles went to
 ```
 
 The DRS of the simulation (`<root>/MIP-DRS7/CMIP7/*/*/<source>/<experiment>/<variant>`, the root from its
@@ -291,7 +329,7 @@ The DRS of the simulation (`<root>/MIP-DRS7/CMIP7/*/*/<source>/<experiment>/<var
 would be the only copy of its data. Refused once published (unpublish it on ESGF first, then `etb reopen`).
 
 `etb reopen` is for a new version of a published simulation (a fix with `apply --break-hardlinks`): from then on,
-steps 3-10 only count what happens after it, so the old QA, DRS and publication no longer show as done. copy,
+steps 3-11 only count what happens after it, so the old QA, DRS and publication no longer show as done. copy,
 deduplicate and `src-removed` are kept.
 
 `etb copy` is safe to run again: a file already in WORK with the same size is kept, one with a different size is
@@ -299,6 +337,53 @@ reported and left alone (exit 1, no milestone), and each file is written under a
 interrupted copy never leaves a truncated file. Running it again on a copied simulation says who copied it and when.
 `etb todo --months N` changes the delay after publication (default 2 months). Records name the user from
 `$ETB_USER` when set (useful in containers, where the image sets `USER=root`).
+
+## STAC item check (`map2stac`)
+
+`map2stac` builds the STAC item that `esgpublish` would send for a mapfile, without sending anything, and can
+validate it against JSON schemas, to find what is wrong before publishing. It runs the publisher's own code
+(esgcet): the same steps as `esgpublish` (mapfile, file scan, dataset records, PID, STAC conversion), up to the
+point where `esgpublish` would send the item to the STAC Transaction API. No network, no login, nothing
+registered: it works on an air-gapped cluster.
+
+```bash
+map2stac $DRS_SIMU --data-node esgf-node.ipsl.fr --data-root /data/drs=esg_dataroot -o $RUN/stac  # <variant>/.mapfiles
+map2stac my.map --config esg.yaml -o stac/                 # an esgpublish configuration file instead
+map2stac $DRS_SIMU ... -o $RUN/stac --esgvoc-schema                     # and validate each item (esgvoc's schema)
+map2stac $DRS_SIMU ... -o $RUN/stac --schema cmip7-schema.json           # or against schema files
+```
+
+```text
+VALID      MIP-DRS7.CMIP7.CMIP.CNRM-CERFACS.CNRM-ESM2-1e.piControl.r1i1p1f1.glb.day.ta.tavg-p19-hxy-air.g101.v20261214.map -> stac/MIP-DRS7.CMIP7....v20261214.json
+INVALID    CMIP6.DCPP.NCAR.CESM1-1-CAM5-CMIP5.dcppA-hindcast.r10i1p1f1.Amon.psl.gn.v20261214.map -> stac/CMIP6.DCPP....v20261214.json
+  note: cmip7_v2.5.11.json is https://esgf.github.io/stac-transaction-api/cmip7/v2.5.11/schema.json, the item declares https://esgf.github.io/stac-transaction-api/cmip6/v2.1.2/schema.json, ...
+  cmip7_v2.5.11.json: <item>: 'summaries' is a required property
+2 mapfile(s): 2 item(s) built, 0 not built; 1 valid, 1 invalid
+```
+
+- **Input**: mapfiles, or directories of `*.map` files (a directory also means its `.mapfiles/` folder: a variant
+  folder of the DRS, where step 8 puts them), as `esgmapfile` writes them, **with checksums** (the item
+  carries each file's SHA256: a mapfile made with `--no-checksum` is not built). The files the mapfile lists are
+  read (time range, bounding box, variable), so they must be reachable from the container.
+- **Configuration**: `--data-node` (the host in every asset `href`) and `--data-root PATH=NAME` (files under
+  PATH are served as `https://<data node>/thredds/fileServer/NAME/...`) are enough. `--config` takes an
+  `esgpublish` configuration file instead; the options override what it says. `--stac-api URL` starts the
+  item's links (`self`, `parent`, ...), `--project` is for a mapfile whose name does not start with the project.
+  The publisher's compliance checks are off (QA is its own step in the toolbox); `--qaqc` turns them on.
+- **Output**: one `<dataset id>.json` per dataset in `-o DIR` (default: the current directory), written even when
+  not valid, so it can be looked at, and `map2stac.json`: what was found, per mapfile (status and errors), and the
+  counts; `etb todo` reads it (step 9, pre-test publication).
+- **Validation**: `--esgvoc-schema` validates each item against the schema esgvoc generates for its project (the
+  same as `esgvoc schema <project>`), from the image's vocabularies, the ones the item's declared extension version
+  comes from: nothing to download. `--schema FILE` validates each item against that schema, offline; give it several times
+  (the project's STAC extension schema, the [STAC item schema](https://schemas.stacspec.org/v1.1.0/item-spec/json-schema/item.json)...).
+  A `$ref` to another schema is never downloaded: it is resolved from the files given, by their `$id` or by their
+  file name next to the referring schema; `--ref FILE` gives a schema that is only referred to (the STAC item
+  schema refers to `common.json`, `bands.json`… next to it, and to the GeoJSON `Feature.json` and
+  `Geometry.json`). A schema that is not the extension the item declares (`stac_extensions`), often another version
+  of it, gets a `note:`. The extension version the item declares comes from the image's esgvoc vocabularies.
+- **Exit code**: 0 every item built (and valid), 1 an item is not valid, 3 an item could not be built (the
+  publisher's messages say why), 2 a usage error.
 
 ## Quick start
 
@@ -309,7 +394,8 @@ make build
 # Check the manifest and etb, run the test pipeline (QA/QC + esgdrs + esgmapfile), then the operator workflow
 make test
 
-# Unit tests of the toolbox scripts, on the host (no image needed; also run by CI on every PR)
+# Unit tests of the toolbox scripts, on the host (no image needed; also run by CI on every PR).
+# map2stac's run the publisher on mapfiles of the golden files: uvx installs esgcet for them.
 make unit
 
 # Interactive shell with your data mounted at /data
@@ -320,6 +406,7 @@ compliance-checker -t wcrp_cmip7 /data/*.nc
 esgdrs make list -p cmip7 /data/
 esgdrs make upgrade -p cmip7 --root /output /data/
 esgmapfile make -p cmip7 --directory /output/MIP-DRS7/ --outdir /output/mapfiles
+map2stac /output/mapfiles --data-node esgf.example.org --data-root /output=esg_dataroot -o /output/stac
 ```
 
 ## Workflow
@@ -340,6 +427,9 @@ incoming netCDF files
     |
     v
 4. Mapfiles (esgmapfile)          -- generate publication mapfiles
+    |
+    v
+5. STAC items (map2stac)          -- pre-test publication: build and validate what esgpublish will send, offline
     |
     v
 ready for ESGF publication
@@ -404,7 +494,7 @@ tb etb todo                                                 # where each simulat
 
 ### Golden files
 
-The `tests/golden/` directory contains small synthetic netCDF files (one per project, ~40-55 KB each) subsetted from real data. They are used by `make test` to validate the full pipeline inside the container.
+The `tests/golden/` directory contains small synthetic netCDF files (one per project, ~40-55 KB each) subsetted from real data. They are used by `make test` to validate the full pipeline inside the container (`tests/run_pipeline.sh`: QA/QC, esgdrs, esgmapfile, then `map2stac` on each mapfile).
 
 To regenerate them from real source files in `test_data/`:
 
@@ -428,6 +518,7 @@ offline, every step through `etb` as an operator would, and checks each one:
 | `cmip7repack -o` | files repacked in place, no `*_cmip7repack` copy |
 | `esgdrs make upgrade --link` | `v<VERSION>/` symlinks to `files/d<VERSION>/`, `latest` → `v<VERSION>`, the DRS file **is** the WORK file (2 links) |
 | `esgmapfile` | one mapfile for the version |
+| `etb todo`, then `map2stac --esgvoc-schema`, with no network | after the mapfiles, the pre-test publication is next, with its command; the STAC item is valid against the schema esgvoc generates, named after the dataset, its asset the DRS file served by the data node, with the mapfile's checksum; then `etb todo`: 1 valid, publication next |
 | `etb todo` along the way | a dry run does not count; the QA step shows the `classify` decision; `etb copy` is recorded as a run, its heartbeat removed |
 | `etb done` …, `etb todo` | published, source removable 2 months later |
 | `etb reopen`, new version | steps 3-10 to do again, copy kept; after `rm`, `src-removed` stays done |
@@ -457,4 +548,8 @@ Key finding: **esgdrs cross-references the filename and global attributes**. Whe
 ## Known limitations
 
 - **CORDEX compliance-checker requires network access**: the `wcrp_cordex_cmip6` checker downloads CMOR tables from GitHub at runtime via `pooch`. This will not work on air-gapped clusters. The esgdrs and esgmapfile steps work fully offline.
+- **map2stac needs checksummed mapfiles**: `esgmapfile --no-checksum` saves time, but the STAC item carries each
+  file's SHA256, so such a mapfile is not built.
+- **map2stac --schema takes files**: other schemas than esgvoc's (the STAC item schema...) are not in the image;
+  download them where there is network, and bring them along.
 - **Vocabulary updates**: to get the latest controlled vocabularies, rebuild the image (`make build`). The esgvoc snapshots are baked into the image at build time; `esgf-toolbox-versions` shows which ones.
