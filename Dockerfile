@@ -34,6 +34,13 @@ RUN uv run esgvoc use universe@latest && \
     uv run esgvoc use cordex-cmip6@latest && \
     chmod -R a+rX "$ESGVOC_HOME"   # esgvoc writes its databases 0600: make them readable by non-root users (pcocc-rs)
 
+# esg-publisher (the esgcet package, esgpublish & co), whole: map2stac (toolbox/) runs its own code, nothing copied.
+# `make build` resolves its latest PyPI release on the host and passes it, so a new release invalidates this layer.
+# jsonschema: map2stac --schema.
+ARG ESGCET_VERSION=latest
+RUN if [ "$ESGCET_VERSION" = latest ]; then uv add esgcet jsonschema; \
+    else uv add "esgcet==${ESGCET_VERSION}" jsonschema; fi
+
 # esgf-fix-tool is released on GitHub, not PyPI: install its release wheel.
 # `make build` resolves the latest tag on the host and passes it, so a new release invalidates this layer.
 ARG ESGF_FIX_TOOL_VERSION=latest
@@ -50,10 +57,11 @@ FROM builder AS app
 RUN find /app/.venv -depth -type d \( -name tests -o -name test \) -exec rm -rf {} +
 
 # --- Extra trim for slim: bytecode caches and type stubs ---
+# globus_sdk (esg-publisher) keeps its stubs: it reads __init__.pyi at runtime to lazy-load its names.
 FROM app AS app-slim
 
 RUN find /app/.venv -depth -type d -name __pycache__ -exec rm -rf {} + && \
-    find /app/.venv \( -name '*.pyc' -o -name '*.pyi' \) -delete
+    find /app/.venv \( -name '*.pyc' -o \( -name '*.pyi' -not -path '*/globus_sdk/*' \) \) -delete
 
 # --- Runtime base: shared libraries, CF table, environment ---
 FROM python:3.12-slim AS runtime
@@ -88,10 +96,11 @@ ENV CF_STANDARD_NAME_TABLE=/opt/cf/cf-standard-name-table.xml
 ENV VIRTUAL_ENV=/app/.venv
 ENV PATH="/app/.venv/bin:${PATH}"
 
-# etb (versions, run log) and esgf-toolbox-versions: see toolbox/
+# etb (versions, run log), esgf-toolbox-versions and map2stac: see toolbox/
 COPY --chmod=755 toolbox/ /opt/esgf-toolbox/
 RUN ln -s /opt/esgf-toolbox/etb.py /usr/local/bin/etb && \
-    ln -s /opt/esgf-toolbox/versions.py /usr/local/bin/esgf-toolbox-versions
+    ln -s /opt/esgf-toolbox/versions.py /usr/local/bin/esgf-toolbox-versions && \
+    ln -s /opt/esgf-toolbox/map2stac.py /usr/local/bin/map2stac
 
 # Passed by `make build`; they only label the build and never change what is installed.
 ARG BUILD_COMMIT=
