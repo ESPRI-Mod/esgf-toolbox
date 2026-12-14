@@ -352,6 +352,16 @@ def test_todo_warnings_end_to_end_with_etb_run(tmp_path, manifest):
 
 WORK = "/data/work/SIM01"
 RUN_DIR = "/data/work/_runs/SIM01"
+VARIANT = "/drs/MIP-DRS7/CMIP7/CMIP/IPSL/IPSL-CM7A/piControl/r1i1p1f1"   # a variant folder of $DRS_SIMU
+
+
+def mapfile_loop(*variants, log_dir=RUN_DIR):
+    """The step-8 command as recorded: the loop over the variant folders, $PROJECT and the log folder expanded."""
+    return ["sh", "-c", etb.MAPFILE_LOOP, "_", "cmip7", log_dir, "8", *variants]
+
+
+STAC_COMMAND = (f"tb map2stac {WORK}/Mapfiles --data-node $ESGF_DATA_NODE --data-root $DRS_ROOT=$ESGF_DATA_ROOT "
+                f"--esgvoc-schema -o {RUN_DIR}/stac")
 
 
 def copied(log, day="2026-11-01"):
@@ -596,7 +606,7 @@ def test_a_line_separates_the_report_from_what_to_do(tmp_path):
     lines = runner.invoke(etb.app, ["todo", "SIM01", "--log", str(log)]).output.splitlines()
     arrow = next(i for i, line in enumerate(lines) if line.startswith("  -> "))
     assert set(lines[arrow - 1]) == {"-"} and len(lines[arrow - 1]) >= 40
-    assert lines[arrow - 2].lstrip().startswith(("·", "✓", "▶")) and "10 rm SRC" in lines[arrow - 2]
+    assert lines[arrow - 2].lstrip().startswith(("·", "✓", "▶")) and "11 rm SRC" in lines[arrow - 2]
 
 
 def test_a_dry_run_that_would_change_nothing_asks_for_a_decision(tmp_path, monkeypatch):
@@ -739,7 +749,7 @@ def test_todo_tells_running_from_dead_by_the_heartbeat(tmp_path, age, state):
     info, s = steps(log)
     assert s[3]["state"] == state and info["current"] == 3
     strip = runner.invoke(etb.app, ["todo", "--log", str(log)]).output.split()[1]
-    assert strip == "✓·" + etb.SYMBOL[state] + "·······"   # running or dead comes first; step 2 not run yet
+    assert strip == "✓·" + etb.SYMBOL[state] + "········"   # running or dead comes first; step 2 not run yet
 
 
 def test_todo_shows_a_copy_in_progress(tmp_path):
@@ -760,12 +770,13 @@ def test_published_waits_then_reopen_starts_again_from_qa(tmp_path, monkeypatch)
     for milestone, day in (("fixed", "2026-11-04"), ("linked", "2026-11-05"), ("published", "2026-11-06")):
         milestone_line(log, "SIM01", milestone, day)
     info, s = steps(log)
-    assert info["category"] == "later" and s[10]["state"] == "waiting" and s[9]["state"] == "done"
+    assert info["category"] == "later" and s[11]["state"] == "waiting" and s[10]["state"] == "done"
+    assert s[9]["state"] == "skipped"  # the pre-test is not in the log: the milestone vouches for it
     result = runner.invoke(etb.app, ["reopen", "SIM01", "--log", str(log), "--note", "v2: comment"])
     assert result.exit_code == 0 and "reopened" in result.output
     info, s = steps(log)
     assert info["category"] == "current" and info["current"] == 3 and info["reopened"]
-    assert [s[i]["state"] for i in range(1, 11)] == ["done", "done", "next"] + ["todo"] * 7
+    assert [s[i]["state"] for i in range(1, 12)] == ["done", "done", "next"] + ["todo"] * 8
     assert runner.invoke(etb.app, ["reopen", "SIM09", "--log", str(log)]).exit_code == 2
 
 
@@ -776,9 +787,10 @@ def test_todo_detail_lists_every_step(tmp_path):
     assert out[0].startswith("SIM01") and "last milestone copied 2026-11-01" in out[0]
     assert out[1].split()[:3] == ["✓", "1", "copy"] and "copied, 3 files" in out[1]
     assert out[2].split()[:3] == ["▶", "2", "deduplicate"]
-    assert set(out[11]) == {"-"}  # the report above, what to do below
-    assert out[12] == "  -> step 2 deduplicate: dry run first"
-    assert out[13] == (f"     tb esgf-fix-tool deduplicate {WORK} --only-under {WORK} --dry-run "
+    assert out[9].split()[:4] == ["·", "9", "pre-test", "publication"]
+    assert set(out[12]) == {"-"}  # the report above, what to do below
+    assert out[13] == "  -> step 2 deduplicate: dry run first"
+    assert out[14] == (f"     tb esgf-fix-tool deduplicate {WORK} --only-under {WORK} --dry-run "
                        f"--fixlog {RUN_DIR}/deduplicate.preview.jsonl")
 
 
@@ -997,12 +1009,19 @@ def test_todo_gives_the_command_of_every_later_step(tmp_path, monkeypatch):
     run_line(log, "2026-11-08", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_final/r.json", "--final"], exit_code=20)
     assert command().startswith("tb esgf-fix-tool classify") and command().endswith("--final --show 30")
     run_line(log, "2026-11-09", ["esgf-fix-tool", "classify", f"{RUN_DIR}/qa_final/r.json", "--final"])
-    assert command() == f"tb esgmapfile make -p $PROJECT --directory $DRS_SIMU --outdir {WORK}/Mapfiles --max-processes 8"
+    assert command() == etb.mapfile_loop_command("$PROJECT", RUN_DIR, "8", "$DRS_SIMU")
+    assert command().startswith("tb sh -c 'p=$1; log=$2; n=$3; shift 3;") and "--outdir \"$d/.mapfiles\"" in command()
     assert todo_json(log, "SIM01")["current"] == 8
-    run_line(log, "2026-11-09", ["esgmapfile", "make", "--directory", "/drs/x", "--outdir", f"{WORK}/Mapfiles"])
+    run_line(log, "2026-11-09", mapfile_loop(VARIANT))
     info = todo_json(log, "SIM01")
-    assert info["current"] == 9 and info["command"] == "tb etb done SIM01 published"
-    assert "publish from the ESGF VM with " + f"{WORK}/Mapfiles/*.map" in info["next"]
+    assert info["current"] == 9 and info["command"] == (
+        f"tb map2stac {VARIANT}/.mapfiles --data-node $ESGF_DATA_NODE --data-root $DRS_ROOT=$ESGF_DATA_ROOT "
+        f"--esgvoc-schema -o {RUN_DIR}/stac")
+    assert "validate them against the esgvoc schema" in info["next"]
+    run_line(log, "2026-11-09", ["map2stac", f"{VARIANT}/.mapfiles", "--esgvoc-schema", "-o", f"{RUN_DIR}/stac"])
+    info = todo_json(log, "SIM01")
+    assert info["current"] == 10 and info["command"] == "tb etb done SIM01 published"
+    assert f"publish from the ESGF VM with the mapfiles in {VARIANT}/.mapfiles" in info["next"]
     milestone_line(log, "SIM01", "published", "2026-11-10")
     assert command() == "rm -r /data/src/SIM01 && tb etb done SIM01 src-removed"
 
@@ -1351,6 +1370,332 @@ def test_mapfiles_after_the_final_gate_as_a_job_and_counted(tmp_path, monkeypatc
     run_line(log, "2026-11-06", ["esgmapfile", "make", "-p", "cmip7", "--outdir", str(work / "Mapfiles")])
     info, s = steps(log)
     assert s[8]["state"] == "done" and s[8]["detail"] == f"2 mapfiles in {work}/Mapfiles" and info["current"] == 9
+
+
+# --- step 9: pre-test publication (map2stac) ---
+
+STAC_JOB = "SIMU={simu} ccc_msub -r stac-{simu} /s/stac-job.sh"
+
+
+def mapped(tmp_path, log, monkeypatch, job=True):
+    """A simulation with its mapfiles made (step 8 done), its WORK and RUN under tmp_path; (work, stac dir)."""
+    work = tmp_path / "work" / "SIM01"
+    (work / "Mapfiles").mkdir(parents=True)
+    if job:
+        monkeypatch.setenv("ETB_JOB_STAC", STAC_JOB)
+    milestone_line(log, "SIM01", "copied", "2026-11-01", src="/data/src/SIM01", work=str(work), files=1)
+    for milestone, day in (("fixed", "2026-11-02"), ("linked", "2026-11-03")):
+        milestone_line(log, "SIM01", milestone, day)
+    run_line(log, "2026-11-04", ["esgf-fix-tool", "classify", f"{tmp_path}/work/_runs/SIM01/qa_final/r.json", "--final"])
+    run_line(log, "2026-11-05", ["esgmapfile", "make", "-p", "cmip7", "--outdir", str(work / "Mapfiles")])
+    return work, tmp_path / "work" / "_runs" / "SIM01" / "stac"
+
+
+def map2stac_run(log, work, stac, day, exit_code=0, summary=None, validate=True, run_id=None):
+    """A recorded map2stac run, and the summary it leaves next to the items (its time: the end of the run)."""
+    run_line(log, day, ["map2stac", f"{work}/Mapfiles", *(["--esgvoc-schema"] if validate else []), "-o", str(stac)],
+             exit_code=exit_code, run_id=run_id)
+    if summary is not None:
+        stac.mkdir(parents=True, exist_ok=True)
+        (stac / etb.STAC_SUMMARY).write_text(json.dumps({"time": f"{day}T09:29:00+00:00", "exit_code": exit_code,
+                                                         "validated": validate, **summary}))
+
+
+def test_after_the_mapfiles_the_pre_test_as_a_job_or_without(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    work, stac = mapped(tmp_path, log, monkeypatch)
+    info, s = steps(log)
+    assert s[8]["state"] == "done" and info["current"] == 9 and s[9]["name"] == "pre-test publication"
+    assert info["command"] == "SIMU=SIM01 ccc_msub -r stac-SIM01 /s/stac-job.sh"
+    assert info["alternative"] == (f"tb map2stac {work}/Mapfiles --data-node $ESGF_DATA_NODE --data-root "
+                                   f"$DRS_ROOT=$ESGF_DATA_ROOT --esgvoc-schema -o {stac}")
+    out = runner.invoke(etb.app, ["todo", "SIM01", "--log", str(log)]).output
+    assert "without a job (a short step, on the login node):" in out and "next, if everything is normal:" in out
+
+
+def test_the_pre_test_without_a_job_when_the_site_has_none(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    monkeypatch.delenv("ETB_JOB_STAC", raising=False)
+    work, stac = mapped(tmp_path, log, monkeypatch, job=False)
+    info = todo_json(log, "SIM01")
+    assert info["command"].startswith(f"tb map2stac {work}/Mapfiles ") and not info["alternative"]
+
+
+def test_valid_items_then_publication(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    work, stac = mapped(tmp_path, log, monkeypatch)
+    map2stac_run(log, work, stac, "2026-11-06", summary={"mapfiles": 3, "built": 3, "not_built": 0,
+                                                         "valid": 3, "invalid": 0})
+    info, s = steps(log)
+    assert s[9]["state"] == "done" and s[9]["detail"] == f"STAC items: 3 valid, 0 invalid in {stac}"
+    assert info["current"] == 10 and info["command"] == "tb etb done SIM01 published"
+
+
+def test_invalid_items_block_and_show_what_is_wrong(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    work, stac = mapped(tmp_path, log, monkeypatch)
+    map2stac_run(log, work, stac, "2026-11-06", exit_code=1,
+                 summary={"mapfiles": 3, "built": 3, "not_built": 0, "valid": 2, "invalid": 1})
+    info, s = steps(log)
+    assert s[9]["state"] == "failed" and info["current"] == 9
+    assert s[9]["detail"] == "map2stac exit 1: items not valid against the schema: 2 valid, 1 invalid"
+    assert info["command"].startswith("grep ") and f"{stac}/map2stac.json" in info["command"]
+    assert _status(info) == "BLOCKED"
+    map2stac_run(log, work, stac, "2026-11-07", exit_code=3,
+                 summary={"mapfiles": 3, "built": 2, "not_built": 1, "valid": 2, "invalid": 0})
+    detail = steps(log)[1][9]["detail"]
+    assert detail == "map2stac exit 3: mapfiles that could not be made into an item: 2 valid, 0 invalid, 1 not built"
+
+
+def _status(info):
+    return etb._status(info)
+
+
+def test_an_earlier_summary_is_not_this_runs(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    work, stac = mapped(tmp_path, log, monkeypatch)
+    map2stac_run(log, work, stac, "2026-11-06", summary={"built": 3, "valid": 3, "invalid": 0})
+    map2stac_run(log, work, stac, "2026-11-07")  # this run left no summary (killed before the end?)
+    assert steps(log)[1][9]["detail"] == f"STAC items built in {stac}"
+
+
+def test_built_but_not_validated_asks_for_the_schema(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    work, stac = mapped(tmp_path, log, monkeypatch)
+    map2stac_run(log, work, stac, "2026-11-06", validate=False, summary={"built": 3, "not_built": 0})
+    info, s = steps(log)
+    assert s[9]["state"] == "next" and "not validated" in s[9]["detail"] and info["current"] == 9
+    assert info["command"] == "SIMU=SIM01 ccc_msub -r stac-SIM01 /s/stac-job.sh"
+
+
+def test_new_mapfiles_are_tested_again(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    work, stac = mapped(tmp_path, log, monkeypatch)
+    map2stac_run(log, work, stac, "2026-11-06", summary={"built": 3, "valid": 3, "invalid": 0})
+    run_line(log, "2026-11-07", ["esgmapfile", "make", "-p", "cmip7", "--outdir", str(work / "Mapfiles")])
+    info, s = steps(log)
+    assert s[9]["state"] == "next" and "test them again" in s[9]["detail"] and info["current"] == 9
+
+
+def test_a_dead_pre_test_job_is_submitted_again(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    work, stac = mapped(tmp_path, log, monkeypatch)
+    unfinished_run(log, ["map2stac", f"{work}/Mapfiles", "--esgvoc-schema", "-o", str(stac)], "dead1",
+                   time="2026-11-06T09:00:00+00:00")  # after the mapfiles: an older run would not count
+    info, s = steps(log)
+    assert s[9]["state"] == "dead" and info["command"] == "SIMU=SIM01 ccc_msub -r stac-SIM01 /s/stac-job.sh"
+
+
+def test_a_queued_pre_test_job_is_in_progress(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    work, stac = mapped(tmp_path, log, monkeypatch)
+    now = datetime.now(UTC).replace(microsecond=0)
+    queued = log.parent / "_runs" / "SIM01"   # next to the shared log, where etb_msub writes
+    queued.mkdir(parents=True)
+    (queued / etb.SUBMITTED).write_text(json.dumps(
+        {"time": now.isoformat(), "job_id": "42", "name": "stac-SIM01", "simu": "SIM01"}) + "\n")
+    info, s = steps(log)
+    assert s[9]["state"] == "running" and "waiting in the queue: 42" in s[9]["detail"] and info["command"] == ""
+
+
+def test_a_published_simulation_cannot_restart_and_the_source_waits(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    monkeypatch.setattr(etb, "_today", lambda: etb.date(2026, 11, 20))
+    work, stac = mapped(tmp_path, log, monkeypatch)
+    milestone_line(log, "SIM01", "published", "2026-11-10")
+    info, s = steps(log)
+    assert s[9]["state"] == "skipped" and s[10]["state"] == "done" and s[11]["state"] == "waiting"
+    result = runner.invoke(etb.app, ["restart", "SIM01", "--from", "8", "--log", str(log)])
+    assert result.exit_code == 2 and "is published" in result.output
+
+
+# --- step 8: the mapfiles in <variant>/.mapfiles of the DRS ---
+
+def linked_and_gated(tmp_path, log, work=None):
+    work = work or tmp_path / "work" / "SIM01"
+    work.mkdir(parents=True, exist_ok=True)
+    milestone_line(log, "SIM01", "copied", "2026-11-01", src="/data/src/SIM01", work=str(work), files=1)
+    for milestone, day in (("fixed", "2026-11-02"), ("linked", "2026-11-03")):
+        milestone_line(log, "SIM01", milestone, day)
+    run_line(log, "2026-11-04", ["esgf-fix-tool", "classify", f"{tmp_path}/work/_runs/SIM01/qa_final/r.json", "--final"])
+    return work, tmp_path / "work" / "_runs" / "SIM01"
+
+
+def test_mapfiles_go_to_each_variant_folder_and_are_counted(tmp_path):
+    log = tmp_path / "runs.jsonl"
+    work, run_dir = linked_and_gated(tmp_path, log)
+    variants = [tmp_path / "drs" / a / "r1i1p1f1" for a in ("CMIP", "ScenarioMIP")]
+    for i, v in enumerate(variants):
+        (v / ".mapfiles").mkdir(parents=True)
+        for k in range(i + 1):
+            (v / ".mapfiles" / f"d{k}.v20261214.map").write_text("x")
+    run_line(log, "2026-11-05", mapfile_loop(*map(str, variants), log_dir=str(run_dir)))
+    info, s = steps(log)
+    assert s[8]["state"] == "done" and info["current"] == 9
+    assert s[8]["detail"] == f"3 mapfiles in {variants[0]}/.mapfiles, {variants[1]}/.mapfiles"
+    assert info["command"].startswith(f"tb map2stac {variants[0]}/.mapfiles {variants[1]}/.mapfiles --data-node")
+
+
+def test_a_failed_mapfile_loop_is_given_again(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    work, run_dir = linked_and_gated(tmp_path, log)
+    monkeypatch.setenv("ETB_JOB_MAPFILE", "SIMU={simu} ccc_msub /s/mapfile-job.sh")
+    run_line(log, "2026-11-05", mapfile_loop(VARIANT, log_dir=str(run_dir)), exit_code=1)  # one variant failed
+    info, s = steps(log)
+    assert s[8]["state"] == "failed" and info["current"] == 8
+
+
+def test_the_mapfile_loop_is_this_simulations_by_its_log_folder(tmp_path):
+    """The DRS paths do not name the simulation: the RUN folder given as --log does (even with no copy milestone)."""
+    log = tmp_path / "runs.jsonl"
+    for milestone, day in (("fixed", "2026-11-02"), ("linked", "2026-11-03")):
+        milestone_line(log, "SIM01", milestone, day)
+    run_line(log, "2026-11-04", ["esgf-fix-tool", "classify", "/w/_runs/SIM01/qa_final/r.json", "--final"])
+    run_line(log, "2026-11-05", mapfile_loop(VARIANT, log_dir="/w/_runs/SIM01"))
+    run_line(log, "2026-11-05", mapfile_loop(VARIANT, log_dir="/w/_runs/OTHER"), exit_code=1)  # another simulation's
+    info, s = steps(log)
+    assert s[8]["state"] == "done" and info["current"] == 9
+    assert info["command"].startswith(f"tb map2stac {VARIANT}/.mapfiles ")
+
+
+def test_without_a_copy_milestone_the_loop_still_names_the_run_folder(tmp_path):
+    """CM7-FT-pi-s.01: no copy milestone, so RUN is unknown ($RUN): it is an argument, expanded by the shell before
+    it is recorded, never inside the quoted script (where it would stay $RUN and name nothing)."""
+    log = tmp_path / "runs.jsonl"
+    for milestone, day in (("fixed", "2026-11-02"), ("linked", "2026-11-03")):
+        milestone_line(log, "SIM01", milestone, day)
+    run_line(log, "2026-11-04", ["esgf-fix-tool", "classify", "/w/_runs/SIM01/qa_final/r.json", "--final"])
+    command = todo_json(log, "SIM01")["command"]
+    script, after = command.split("' _ ")
+    assert "$RUN" not in script and after == "$PROJECT $RUN 8 $DRS_SIMU"
+
+
+def test_published_is_backed_by_the_mapfile_loop(tmp_path):
+    log = tmp_path / "runs.jsonl"
+    work, run_dir = linked_and_gated(tmp_path, log)
+    run_line(log, "2026-11-05", mapfile_loop(VARIANT, log_dir=str(run_dir)))
+    milestone_line(log, "SIM01", "published", "2026-11-06")
+    assert not any(w.startswith("published") for w in todo_json(log, "SIM01")["warnings"])
+
+
+def test_the_flat_mapfiles_of_before_are_still_understood(tmp_path):
+    log = tmp_path / "runs.jsonl"
+    work, run_dir = linked_and_gated(tmp_path, log)
+    (work / "Mapfiles").mkdir()
+    (work / "Mapfiles" / "a.v1.map").write_text("x")
+    run_line(log, "2026-11-05", ["esgmapfile", "make", "-p", "cmip7", "--outdir", str(work / "Mapfiles")])
+    info, s = steps(log)
+    assert s[8]["detail"] == f"1 mapfiles in {work}/Mapfiles"
+    assert info["command"].startswith(f"tb map2stac {work}/Mapfiles --data-node")
+
+
+def test_restart_from_the_mapfiles_sets_the_variant_mapfiles_aside(tmp_path):
+    log = tmp_path / "runs.jsonl"
+    work, run_dir = linked_and_gated(tmp_path, log)
+    variant = tmp_path / "drs" / "r1i1p1f1"
+    (variant / ".mapfiles").mkdir(parents=True)
+    (variant / ".mapfiles" / "a.v1.map").write_text("x")
+    run_line(log, "2026-11-05", mapfile_loop(str(variant), log_dir=str(run_dir)))
+    result = runner.invoke(etb.app, ["restart", "SIM01", "--from", "8", "--log", str(log)])
+    assert result.exit_code == 0 and "restarted from step 8 (mapfiles); next: etb todo SIM01" in result.output
+    (undo,) = todo_json(log, "SIM01")["undo"]
+    assert undo.startswith(f"mv {variant}/.mapfiles {variant}/.mapfiles.before-")
+
+
+def test_restart_from_8_moves_the_flat_mapfiles_of_before_to_the_variant_folders(tmp_path):
+    """The first simulation: mapfiles in WORK/Mapfiles (old job), pre-tested; restart --from 8 for .mapfiles."""
+    log = tmp_path / "runs.jsonl"
+    work, run_dir = linked_and_gated(tmp_path, log)
+    (work / "Mapfiles").mkdir()
+    (work / "Mapfiles" / "a.v1.map").write_text("x")
+    run_line(log, "2026-11-05", ["esgmapfile", "make", "-p", "cmip7", "--directory", VARIANT, "--outdir",
+                                 str(work / "Mapfiles"), "--max-processes", "16"])
+    run_line(log, "2026-11-06", ["map2stac", f"{work}/Mapfiles", "--esgvoc-schema", "-o", f"{run_dir}/stac"])
+    assert todo_json(log, "SIM01")["current"] == 10
+    runner.invoke(etb.app, ["restart", "SIM01", "--from", "8", "--log", str(log)])
+    info, s = steps(log)
+    assert info["current"] == 8 and [s[i]["state"] for i in (8, 9, 10)] == ["next", "todo", "todo"]
+    assert info["undo"] == [f"mv {work}/Mapfiles {work}/Mapfiles.before-{etb._now()[:10].replace('-', '')}"
+                            "   # the old mapfiles, set aside"]
+    assert info["command"] == etb.mapfile_loop_command("$PROJECT", str(run_dir), "8", "$DRS_SIMU")
+    run_line(log, "2999-01-01", mapfile_loop(VARIANT, log_dir=str(run_dir)))   # the new mapfiles: undo done with
+    info, s = steps(log)
+    assert info["undo"] == [] and s[8]["state"] == "done" and info["current"] == 9
+
+
+# --- progress (ETA) of steps 8 and 9 while they run ---
+
+def drs_variant(tmp_path, datasets):
+    """A variant folder: {dataset path: {version: number of files}}, plus a files/ folder esgmapfile skips."""
+    variant = tmp_path / "drs" / "r1i1p1f1"
+    for dataset, versions in datasets.items():
+        for version, n in versions.items():
+            vdir = variant / dataset / version
+            vdir.mkdir(parents=True)
+            for i in range(n):
+                (vdir / f"f{i}.nc").write_text("x")
+        (variant / dataset / "files" / "d1").mkdir(parents=True)
+        (variant / dataset / "files" / "d1" / "ignored.nc").write_text("x")
+    return variant
+
+
+def esgmapfile_log(run_dir, name, success, error=0, age=None):
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log = run_dir / f"esgmapfile-{name}.log"
+    log.write_text(":: COMMAND :: esgmapfile make\n:: INFO    :: Loading CV\n"
+                   + ":: SUCCESS :: ds <-- /f.nc\n" * success + ":: ERROR   :: ds <-- /bad.nc\n" * error)
+    if age is not None:
+        os.utime(log, (time.time() - age,) * 2)
+
+
+def running_mapfile_loop(log, run_dir, variant, minutes_ago=10, script=None):
+    start = (datetime.now(UTC) - timedelta(minutes=minutes_ago)).isoformat(timespec="seconds")
+    argv = ["sh", "-c", script or etb.MAPFILE_LOOP, "_", "cmip7", str(run_dir), "8", str(variant)]
+    unfinished_run(log, argv, "map1", heartbeat_age=10, time=start)
+
+
+def test_the_mapfiles_running_show_files_done_and_time_left(tmp_path):
+    log = tmp_path / "runs.jsonl"
+    work, run_dir = linked_and_gated(tmp_path, log)
+    # 2 datasets: the latest version only (3 + 2 files), the older v1 and files/ not counted
+    variant = drs_variant(tmp_path, {"glb/day/ta": {"v1": 4, "v2": 3}, "glb/mon/tas": {"v2": 2}})
+    esgmapfile_log(run_dir, "old", success=99, age=3600)   # an earlier run's log
+    esgmapfile_log(run_dir, "now", success=2, error=1)
+    running_mapfile_loop(log, run_dir, variant)
+    info, s = steps(log)
+    assert s[8]["state"] == "running" and info["current"] == 8
+    assert s[8]["detail"].endswith(": 3/5 files (60%), 1 failed, ~7 min left")
+
+
+def test_less_than_a_minute_left_is_said_so():
+    assert etb._duration(20) == "<1 min" and etb._duration(90) == "2 min" and etb._duration(7200) == "2.0 h"
+
+
+def test_a_mapfile_loop_given_a_version_counts_that_version(tmp_path):
+    log = tmp_path / "runs.jsonl"
+    work, run_dir = linked_and_gated(tmp_path, log)
+    variant = drs_variant(tmp_path, {"glb/day/ta": {"v1": 4, "v2": 3}})
+    esgmapfile_log(run_dir, "now", success=0)
+    script = etb.MAPFILE_LOOP.replace('"$n" ||', '"$n" --version 1 ||')
+    running_mapfile_loop(log, run_dir, variant, script=script)
+    assert steps(log)[1][8]["detail"].endswith(": 0/4 files (0%), starting (loading the vocabularies)")
+
+
+def test_the_pre_test_running_shows_mapfiles_done_and_time_left(tmp_path, monkeypatch):
+    log = tmp_path / "runs.jsonl"
+    work, stac = mapped(tmp_path, log, monkeypatch)
+    start = datetime.now(UTC) - timedelta(minutes=10)
+    unfinished_run(log, ["map2stac", f"{work}/Mapfiles", "--esgvoc-schema", "-o", str(stac)], "stac1",
+                   heartbeat_age=10, time=start.isoformat(timespec="seconds"))
+    stac.mkdir(parents=True)
+    summary = {"time": datetime.now(UTC).isoformat(timespec="seconds"), "finished": False, "mapfiles": 40, "done": 10,
+               "invalid": 1, "not_built": 0, "validated": True}
+    (stac / etb.STAC_SUMMARY).write_text(json.dumps(summary))
+    info, s = steps(log)
+    assert s[9]["state"] == "running"
+    assert s[9]["detail"].endswith(": 10/40 mapfiles (25%), 1 invalid, ~30 min left")
+    (stac / etb.STAC_SUMMARY).write_text(json.dumps({**summary, "finished": True}))
+    assert "mapfiles (" not in steps(log)[1][9]["detail"]   # a finished summary: no progress any more
 
 
 def test_a_non_zero_exit_without_failed_file_is_said_so(tmp_path):

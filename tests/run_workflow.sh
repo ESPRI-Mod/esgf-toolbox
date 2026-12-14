@@ -2,7 +2,8 @@
 # The operator workflow, end to end, on a copy of the CMIP7 golden file (docs: README "Workflow test").
 # Every step goes through etb, as an operator would; each one is checked. Works offline.
 #
-#   copy (twice) -> deduplicate (dry run) -> QA -> fix -> QA -> repack -> DRS by hard link -> mapfiles
+#   copy (twice) -> deduplicate (dry run) -> QA -> fix -> QA -> repack -> DRS by hard link -> mapfiles in
+#   <variant>/.mapfiles -> STAC item (map2stac, offline), both with the commands etb todo gives
 #   -> milestones and etb todo -> new version with --break-hardlinks -> rm the source
 #
 # Expects golden files mounted at /data (read-only is fine: the test works on copies).
@@ -30,6 +31,12 @@ fail() { echo "   FAILED: $*"; exit 1; }
 check() { local what=$1; shift; if "$@"; then pass "$what"; else fail "$what"; fi; }
 report() { ls "$RUN/$1"/qa_result_*[0-9a-f].json; }   # the full report, not the .cluster.json
 milestone() { python3 -c "import json,sys; d=json.loads(sys.stdin.read()); print(d['$1'])"; }
+step_now() {  # fields of etb todo $SIMU --json, space-separated: a key, or stateN / detailN / commandN of step N
+    etb todo "$SIMU" --json | python3 -c "import json, re, sys; d = json.load(sys.stdin)
+def get(k):
+    m = re.fullmatch('(state|detail|command)([0-9]+)', k)
+    return d['steps'][int(m[2]) - 1][m[1]] if m else d[k]
+print(*map(get, sys.argv[1:]))" "$@"; }
 in_two_months() {  # today + 2 months, clamped to the end of the month like etb (not GNU date, which overflows)
     python3 -c "import calendar, datetime as d; t = d.datetime.now(d.UTC).date(); m = t.month + 1; y = t.year + m // 12; m = m % 12 + 1
 print(t.replace(year=y, month=m, day=min(t.day, calendar.monthrange(y, m)[1])))"; }
@@ -118,10 +125,30 @@ check "the DRS file is the WORK file (2 links, same inode)" \
 check "the source is untouched (its own file)" bash -c "! [ '$SRC'/ATM/Output/*.nc -ef '$WORK_FILE' ]"
 etb done "$SIMU" linked --note "v$VERSION" > /dev/null || fail "etb done linked"
 
-step "7. mapfiles and publication"
-etb run -- esgmapfile make -p cmip7 --directory "$DRS_ROOT/MIP-DRS7" --outdir "$RUN/mapfiles" \
-    --version "$VERSION" > esgmapfile.log 2>&1 || fail "esgmapfile"
-check "one mapfile for version $VERSION" test "$(ls "$RUN"/mapfiles/*.v$VERSION.map | wc -l)" = 1
+step "7. mapfiles, pre-test publication (map2stac) and publication"
+# the commands etb todo gives, run as an operator would (tb records them; $PROJECT, $DRS_SIMU... from etb-env.sh)
+tb() { etb run -- "$@"; }
+PROJECT=cmip7 DRS_SIMU=$(ls -d "$DRS_ROOT"/MIP-DRS7/CMIP7/*/*/*/*/*) ESGF_DATA_NODE=esgf.example.org ESGF_DATA_ROOT=esg_dataroot
+check "etb todo: step 8, the mapfiles into <variant>/.mapfiles of the DRS" \
+    bash -c '[[ $1 == "tb sh -c "*"--outdir \"\$d/.mapfiles\""* ]]' _ "$(step_now command8)"
+eval "$(step_now command8)" > esgmapfile.log 2>&1 || { cat esgmapfile.log; fail "esgmapfile (etb todo's step 8)"; }
+check "one mapfile for version $VERSION, in the variant folder's .mapfiles" \
+    test "$(ls "$DRS_SIMU"/.mapfiles/*.v$VERSION.map | wc -l)" = 1
+check "esgmapfile's log in RUN" bash -c 'ls "$1"/esgmapfile-*.log > /dev/null' _ "$RUN"
+check "etb todo: the mapfiles counted, then the pre-test publication (map2stac --esgvoc-schema)" \
+    bash -c '[[ $1 == "done 1 mapfiles in $2/.mapfiles todo tb map2stac $2/.mapfiles "*" --esgvoc-schema "* ]]' _ \
+    "$(step_now state8 detail8 state9 command9)" "$DRS_SIMU"
+eval "$(step_now command9)" > map2stac.log 2>&1 || { cat map2stac.log; fail "map2stac (etb todo's step 9)"; }
+check "map2stac: valid against the schema esgvoc generates, with no network" grep -q "^VALID " map2stac.log
+MAPFILE=$(ls "$DRS_SIMU"/.mapfiles/*.map)
+ITEM=$RUN/stac/$(basename "$MAPFILE" .map).json
+check "map2stac: the STAC item, built offline, named after the dataset" test -f "$ITEM"
+check "its asset is the DRS file, served by the data node" \
+    grep -q "\"href\": \"https://esgf.example.org/thredds/fileServer/esg_dataroot/MIP-DRS7/.*/v$VERSION/" "$ITEM"
+check "its checksum is the mapfile's" \
+    grep -q "\"file:checksum\": \"1220$(grep -o 'checksum=[0-9a-f]*' "$MAPFILE" | cut -d= -f2)\"" "$ITEM"
+check "etb todo: pre-test done, 1 valid, 0 invalid" \
+    bash -c '[[ $1 == "done STAC items: 1 valid, 0 invalid in "* ]]' _ "$(step_now state9 detail9)"
 etb done "$SIMU" published > /dev/null || fail "etb done published"
 TODO=$(etb todo "$SIMU" --json)
 check "etb todo: published, source removable 2 months later" bash -c \
@@ -139,7 +166,7 @@ etb reopen "$SIMU" --note "v2: comment on ta" > /dev/null || fail "etb reopen"
 states() { etb todo "$SIMU" --json | python3 -c "import json,sys; print(' '.join(s['state'] for s in json.load(sys.stdin)['steps']))"; }
 # (deduplicate only ran as a dry run here, so step 2 is still to do)
 check "etb todo: reopened, QA to publication to do again, copy kept" \
-    bash -c "[[ '$(states)' == 'done next todo todo todo todo todo todo todo todo' ]]"
+    bash -c "[[ '$(states)' == 'done next todo todo todo todo todo todo todo todo todo' ]]"
 python3 - "$WORK_FILE" "$RUN/fixplan_v2.json" <<'EOF'
 import json, sys
 step = {"rule": "C001", "fix": "set_var_attr", "params": {"var": "ta", "attr": "comment", "value": "new version"}}
@@ -164,7 +191,7 @@ rm -r "$SRC"
 etb done "$SIMU" src-removed > /dev/null || fail "etb done src-removed"
 # apply --break-hardlinks counts as the fix of the new version (step 4)
 check "etb todo: source removed, the new version still to do" \
-    bash -c "[[ '$(states)' == 'done next todo done todo todo todo todo todo done' ]]"
+    bash -c "[[ '$(states)' == 'done next todo done todo todo todo todo todo todo done' ]]"
 etb abandon SIM02 --delete --note "test copy" > abandon.out || fail "etb abandon SIM02 --delete"
 check "etb abandon --delete: SIM02's WORK removed, hidden from etb todo, the source untouched" bash -c \
     "[ ! -e '$ROOT/work/SIM02' ] && ! etb todo | grep -q SIM02 && etb todo --all | grep -q 'SIM02.*abandoned' \
